@@ -230,13 +230,17 @@ private struct JSONParser {
 	mutating func number() throws -> JSONValue {
 		let start = i
 		if i < bytes.count, bytes[i] == UInt8(ascii: "-") { i += 1 }
-		var digits = 0
+		guard i < bytes.count else { throw JSONError.syntax }
 		var isInt = true
-		while i < bytes.count, (0x30...0x39).contains(bytes[i]) {
+		if bytes[i] == UInt8(ascii: "0") {
 			i += 1
-			digits += 1
+			if i < bytes.count, (0x30...0x39).contains(bytes[i]) { throw JSONError.syntax }
+		} else if (0x31...0x39).contains(bytes[i]) {
+			i += 1
+			while i < bytes.count, (0x30...0x39).contains(bytes[i]) { i += 1 }
+		} else {
+			throw JSONError.syntax
 		}
-		guard digits > 0 else { throw JSONError.syntax }
 		if i < bytes.count, bytes[i] == UInt8(ascii: ".") {
 			isInt = false
 			i += 1
