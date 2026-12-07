@@ -3,13 +3,23 @@
 // density, so the raw text is always shown for copy/paste as a fallback.
 
 import SwiftUI
+import VaultCommands
 
 struct TokenQRView: View {
 	let token: String
 
+	private var qrImage: NSImage? {
+		// PQ TokenA uses compact 1,345-byte binary QR framing so it fits QR level M
+		// (2,331-byte cap); base64-JSON remains in the copy/paste box below.
+		if let binary = TokenQR.encodeTokenA(token) {
+			return QRCode.image(from: binary)
+		}
+		return QRCode.image(from: token)
+	}
+
 	var body: some View {
 		VStack(spacing: 8) {
-			if let image = QRCode.image(from: token) {
+			if let image = qrImage {
 				Image(nsImage: image)
 					.interpolation(.none)
 					.resizable()

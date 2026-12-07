@@ -92,7 +92,7 @@ func enableRunOnly(_ a: ParsedArgs) throws {
 
 // Commands allowed on a run-only box: none of them prints an item's value.
 // `proxy` is left out: it forwards binary upstream responses unredacted.
-let runOnlyCommands: Set<String> = ["run", "list", "vaults", "sync", "auth", "invite", "join", "device-confirm", "run-only"]
+let runOnlyCommands: Set<String> = ["run", "list", "vaults", "sync", "auth", "invite", "join", "device-confirm", "run-only", "pq-status", "pq-upgrade"]
 
 // Names a `.env` may not declare on a run-only box: declared values win over the
 // stripped vault credentials, so a manifest could hand them to the child.

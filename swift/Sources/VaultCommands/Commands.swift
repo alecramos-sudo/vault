@@ -29,6 +29,8 @@ let help = """
 	  vaults                       List local vaults
 	  rotate                       Issue a new key epoch (conflict-free)
 	  device-remove (--device <id> | --user <id>)   Revoke a device or a person, then rotate
+	  pq-status [--relay <url>]    Show device PQ readiness, pending age, and relay capabilities
+	  pq-upgrade [--relay <url>]   Generate an X-Wing key for this device and publish set-device-pq
 
 	Global: --vault <name> selects a vault (default "\(defaultVault)"); --db <path> overrides the file.
 	  --json                       Emit one JSON object per command (machine contract).
@@ -348,6 +350,24 @@ func run(_ argv: [String]) async throws -> Int32 {
 func describe(_ error: Error) -> String {
 	(error as? VaultError)?.description ?? (error as? StoreError)?.description ?? (error as? RelayError)?.description
 		?? (error as? TotpError)?.description ?? "\(error)"
+}
+
+public enum TokenQR {
+	// Returns the compact 1,345-byte binary QR frame when `encoded` is a v2 PQ TokenA; nil otherwise.
+	public static func encodeTokenA(_ encoded: String) -> Data? {
+		guard let token = try? TokenA.decode(encoded), token.pqPub != nil else { return nil }
+		return try? token.encodeQRBinary()
+	}
+
+	// Decodes a 1,345-byte binary TokenA QR payload into its canonical base64-JSON string.
+	public static func decodeTokenA(_ binary: Data) -> String? {
+		(try? TokenA.decodeQRBinary(binary))?.encoded
+	}
+
+	// Extracts raw QR byte-mode payload bytes from CIQRCodeDescriptor.errorCorrectedPayload.
+	public static func extractByteModePayload(errorCorrectedPayload: Data, symbolVersion: Int) -> Data? {
+		QRByteMode.extractPayload(errorCorrectedPayload: errorCorrectedPayload, symbolVersion: symbolVersion)
+	}
 }
 
 public enum VaultCommands {
