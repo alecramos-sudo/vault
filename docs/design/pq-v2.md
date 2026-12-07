@@ -347,10 +347,10 @@ Verified in `/tmp` against **`swift-crypto` `5.2.0`** with all 6 repo dependenci
 
 1. **Dependency resolution — clean, no diamond conflicts:**
    `swift-crypto 5.2.0` resolves cleanly alongside `swift-certificates 1.21.2`, `swift-nio-ssl 2.37.8`, `async-http-client 1.37.1`, `swift-asn1 1.7.6`, and `swift-nio 2.105.3`.
-2. **Breaking platform availability on macOS (open decision for the owner in §10):**
+2. **Breaking platform availability on macOS (resolved in §10):**
    Because `swift-crypto` delegates `Crypto` on Darwin to system `CryptoKit`, `XWingMLKEM768X25519` fails to compile under `.macOS(.v14)` with:
    `error: 'XWingMLKEM768X25519' is only available in macOS 26.0 or newer`.
-   - **Proposed choice (pending the owner's confirmation in §10):** Raise `swift/Package.swift:12` to `platforms: [.macOS(.v26)]` and `macos/vault.xcodeproj/project.pbxproj:205,264` to `MACOSX_DEPLOYMENT_TARGET = 26.0`. CI already builds on `macos-26` with Xcode 26.6 / Swift 6.3.3 (`.github/workflows/ci.yml:94,99,114,136`). (If any Mac still runs macOS 14/15, `sealV2`/`unsealV2` would need `#available(macOS 26.0, *)` gating and fail closed on older macOS.)
+   - **Decision:** Raise `swift/Package.swift:12` to `platforms: [.macOS(.v26)]` and `macos/vault.xcodeproj/project.pbxproj:205,264` to `MACOSX_DEPLOYMENT_TARGET = 26.0` (confirmed by the owner on 2026-12-07). CI already builds on `macos-26` with Xcode 26.6 / Swift 6.3.3 (`.github/workflows/ci.yml:94,99,114,136`).
 3. **API compatibility across all existing call sites — zero breaking changes:**
    - `Primitives.swift` (`SHA256`, `Curve25519`, `HKDF<SHA256>`, `AES.GCM`): unchanged.
    - `KDF/KDF.swift:1,91` (`KDF.Scrypt.deriveKey`): verified compiles unchanged.
@@ -520,7 +520,7 @@ Each PR stays small, independently testable, and mergeable on green CI across ma
 
 ### For the Owner (Product & Operations)
 
-1. **macOS minimum version (14 → 26):** `CryptoKit.XWingMLKEM768X25519` requires `macOS 26.0+`. OK to raise `swift/Package.swift` and `macos/vault.xcodeproj` from macOS 14 to macOS 26 (matching CI `macos-26`), or do any Macs still run macOS 14/15?
+1. **macOS minimum version (14 → 26) — Resolved (2026-12-07):** The owner chose macOS 26 as the minimum deployment target (`swift/Package.swift` and `macos/vault.xcodeproj` raised from 14 to 26, matching CI `macos-26`).
 2. **QR enrollment for PQ `TokenA`:** Base64-JSON `TokenA` with a 1216 B X-Wing public key (+ 64 B self-signature) overflows QR level M (2,331 B cap). Confirm binary QR framing (1,345 B, scannable at QR-M) in `Vault.app` vs. falling back to copy/paste for PQ tokens.
 3. **iOS app timing:** There is no `ios/` target in this repo today (`macos/` only). Because `personal` is excluded from shared-user agent machines and all agent boxes (§6.3), a single personal macOS device + dedicated `personal` Worker is a single-device setup until iOS (or a second personal non-agent Mac) is enrolled. Should iOS (`VaultCore` + SwiftUI + Face ID Secure Enclave) be planned right after Phase 4, or before rolling out `personal`?
 4. **Chrome import duplicate default:** Confirm `--on-duplicate rename` (e.g. `GitHub (user@example.com)`) as the Chrome import default.
