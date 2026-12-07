@@ -1,4 +1,4 @@
-import _CryptoExtras
+import CryptoExtras
 import Foundation
 
 // Password KDF and key split (spec §3.1, §15.6).
