@@ -42,7 +42,7 @@ public enum SealedGrant: Sendable, Equatable {
 	public init?(json: JSONValue) {
 		guard case .object(let members) = json else { return nil }
 		if let v = json["v"] {
-			guard case .int(2) = v,
+			guard v.int == 2,
 				members.count == 2,
 				members[0].key == "v",
 				members[1].key == "box",

@@ -289,6 +289,17 @@ private func parseContext(_ j: JSONValue) -> SealContext {
 		let nonCanonB64 = paddedEnv.base64.replacingOccurrences(of: "=", with: "")
 		#expect(nonCanonB64 != paddedEnv.base64)
 
+		// Numeric 2 in any JSON spelling (2.0, 2e0) is accepted to match JS JSON.parse,
+		// and re-serializes canonically as {"v":2,"box":...}.
+		for altV2 in [
+			#"{"v":2.0,"box":"\#(validBox)"}"#,
+			#"{"v":2e0,"box":"\#(validBox)"}"#,
+		] {
+			let parsedAlt = SealedGrant(json: try JSONValue.parse(altV2))
+			#expect(parsedAlt == minGrant, "\(altV2)")
+			#expect(parsedAlt?.json.stringify() == minJSON, "\(altV2)")
+		}
+
 		let malformed: [String] = [
 			#"{"v":1,"ephPub":"AAAA","iv":"BBBB","ct":"CCCC","tag":"DDDD"}"#,
 			#"{"v":null,"ephPub":"AAAA","iv":"BBBB","ct":"CCCC","tag":"DDDD"}"#,
@@ -296,7 +307,7 @@ private func parseContext(_ j: JSONValue) -> SealContext {
 			#"{"v":3,"box":"\#(validBox)"}"#,
 			#"{"v":"2","box":"\#(validBox)"}"#,
 			#"{"v":true,"box":"\#(validBox)"}"#,
-			#"{"v":2.0,"box":"\#(validBox)"}"#,
+			#"{"v":2.5,"box":"\#(validBox)"}"#,
 			#"{"v":2}"#,
 			#"{"v":2,"box":123}"#,
 			#"{"box":"\#(validBox)","v":2}"#,
