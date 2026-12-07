@@ -103,6 +103,46 @@ public struct SyncRequest: Sendable, Equatable {
 	}
 }
 
+// Relay protocol version and capabilities advertised on /health and /sync.
+// Capabilities are added only as each feature is implemented on the relay
+// (pq-enforce in PR 4, compact in PR 5, device-auth in PR 6).
+public enum RelayProtocol {
+	public static let version = 2
+	public static let capabilities = ["pq-v2"]
+}
+
+public struct RelayCapabilitiesCache: Sendable, Equatable {
+	public var url: String
+	public var protocolVersion: Int
+	public var capabilities: [String]
+	public var observedAtMs: Int64
+
+	public init(url: String, protocolVersion: Int, capabilities: [String], observedAtMs: Int64) {
+		self.url = url
+		self.protocolVersion = protocolVersion
+		self.capabilities = capabilities
+		self.observedAtMs = observedAtMs
+	}
+
+	public var json: JSONValue {
+		.obj([
+			"url": .string(url),
+			"protocolVersion": .int(Int64(protocolVersion)),
+			"capabilities": .array(capabilities.map { .string($0) }),
+			"observedAtMs": .int(observedAtMs),
+		])
+	}
+
+	public init?(json: JSONValue) {
+		guard let url = json["url"]?.string,
+			let pv = json["protocolVersion"]?.int,
+			let caps = json["capabilities"]?.array?.compactMap({ $0.string }),
+			let ts = json["observedAtMs"]?.int
+		else { return nil }
+		self.init(url: url, protocolVersion: Int(pv), capabilities: caps, observedAtMs: ts)
+	}
+}
+
 public struct SyncResponse: Sendable, Equatable {
 	public var ops: [OpEnvelope]
 	public var vector: VersionVector
@@ -111,10 +151,13 @@ public struct SyncResponse: Sendable, Equatable {
 	public var grants: [GrantRow]
 	public var lacksAuth: [String]
 	public var lacksRotations: [String]
+	public var relayProtocolVersion: Int?
+	public var relayCapabilities: [String]?
 
 	public init(
 		ops: [OpEnvelope], vector: VersionVector, authLog: [LogEntry], rotations: [String], grants: [GrantRow],
-		lacksAuth: [String], lacksRotations: [String]
+		lacksAuth: [String], lacksRotations: [String],
+		relayProtocolVersion: Int? = nil, relayCapabilities: [String]? = nil
 	) {
 		self.ops = ops
 		self.vector = vector
@@ -123,14 +166,21 @@ public struct SyncResponse: Sendable, Equatable {
 		self.grants = grants
 		self.lacksAuth = lacksAuth
 		self.lacksRotations = lacksRotations
+		self.relayProtocolVersion = relayProtocolVersion
+		self.relayCapabilities = relayCapabilities
 	}
 
 	public var json: JSONValue {
-		.obj([
-			"ops": .array(ops.map(\.json)), "vector": vector.json, "authLog": .array(authLog.map(\.json)),
-			"rotations": .array(rotations.map { .string($0) }), "grants": .array(grants.map(\.json)),
-			"lacksAuth": .array(lacksAuth.map { .string($0) }), "lacksRotations": .array(lacksRotations.map { .string($0) }),
-		])
+		var m: [JSONMember] = [
+			JSONMember("ops", .array(ops.map(\.json))), JSONMember("vector", vector.json),
+			JSONMember("authLog", .array(authLog.map(\.json))),
+			JSONMember("rotations", .array(rotations.map { .string($0) })), JSONMember("grants", .array(grants.map(\.json))),
+			JSONMember("lacksAuth", .array(lacksAuth.map { .string($0) })),
+			JSONMember("lacksRotations", .array(lacksRotations.map { .string($0) })),
+		]
+		if let v = relayProtocolVersion { m.append(JSONMember("relayProtocolVersion", .int(Int64(v)))) }
+		if let caps = relayCapabilities { m.append(JSONMember("relayCapabilities", .array(caps.map { .string($0) }))) }
+		return .object(m)
 	}
 
 	public init?(json: JSONValue) {
@@ -148,6 +198,8 @@ public struct SyncResponse: Sendable, Equatable {
 		self.grants = (json["grants"]?.array ?? []).compactMap { GrantRow(json: $0) }
 		self.lacksAuth = strings("lacksAuth") ?? []
 		self.lacksRotations = strings("lacksRotations") ?? []
+		self.relayProtocolVersion = json["relayProtocolVersion"]?.int.map(Int.init)
+		self.relayCapabilities = strings("relayCapabilities")
 	}
 }
 

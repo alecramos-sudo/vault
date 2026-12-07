@@ -55,7 +55,15 @@ public enum RelayHandler {
 	private static func strings(_ v: JSONValue?) -> [String] { v?.array?.compactMap { $0.string } ?? [] }
 
 	public static func handle(_ req: RelayRequest, store: RelayStorage, deps: RelayDeps) async -> RelayResponse {
-		if req.method == "GET" && req.path == "/health" { return RelayResponse(status: 200, body: .obj(["ok": .bool(true)])) }
+		if req.method == "GET" && req.path == "/health" {
+			return RelayResponse(
+				status: 200,
+				body: .obj([
+					"ok": .bool(true),
+					"protocolVersion": .int(Int64(RelayProtocol.version)),
+					"capabilities": .array(RelayProtocol.capabilities.map { .string($0) }),
+				]))
+		}
 		guard req.method == "POST" else { return RelayResponse(status: 405, body: .obj(["error": "method not allowed"])) }
 		guard await deps.authorize(req.headers) else { return RelayResponse(status: 403, body: .obj(["error": "forbidden"])) }
 		do {
@@ -82,7 +90,9 @@ public enum RelayHandler {
 			ops: try store.opsSince(team, vector), vector: try store.vector(team),
 			authLog: try store.authExcept(team, Set(authHashes)), rotations: try store.rotationsExcept(team, Set(rotIds)),
 			grants: try store.allGrants(team), lacksAuth: try store.authLacking(team, authHashes),
-			lacksRotations: try store.rotationsLacking(team, rotIds))
+			lacksRotations: try store.rotationsLacking(team, rotIds),
+			relayProtocolVersion: RelayProtocol.version,
+			relayCapabilities: RelayProtocol.capabilities)
 		return RelayResponse(status: 200, body: resp.json)
 	}
 
