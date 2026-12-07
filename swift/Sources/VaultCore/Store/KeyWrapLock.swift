@@ -118,29 +118,33 @@ private actor KeyWrapLockRegistry {
 	}
 #endif
 
+private func canonicalDatabasePath(_ path: String) -> String {
+	#if !os(Windows)
+		if let resolved = realpath(path, nil) {
+			defer { free(resolved) }
+			return String(cString: resolved)
+		}
+	#endif
+	return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+}
+
 extension Store {
-	// Sidecar advisory lock path next to the vault DB (nil for `:memory:` or URI stores).
+	// Sidecar advisory lock path next to the canonical vault DB (nil for `:memory:` or URI stores).
 	public var keyWrapLockPath: String? {
 		guard !path.isEmpty, path != ":memory:", !path.lowercased().hasPrefix("file:") else { return nil }
-		return path + ".keylock"
-	}
-
-	private var keyWrapLockKey: String {
-		if let lockPath = keyWrapLockPath {
-			return "file:" + URL(fileURLWithPath: lockPath).standardizedFileURL.resolvingSymlinksInPath().path
-		}
-		return "mem:\(ObjectIdentifier(self))"
+		return canonicalDatabasePath(path) + ".keylock"
 	}
 
 	// Cross-process + in-process exclusive lock for private-key snapshot/re-wrap flows
 	// (`pqUpgrade`, `setKeystore`), held from wrap-key open through DB commit so concurrent
 	// writers cannot overwrite `encPrivKeys` under a stale keystore binding or drop keys.
 	public func withKeyWrapLock<T>(_ body: () async throws -> T) async throws -> T {
-		let key = keyWrapLockKey
+		let lockPath = keyWrapLockPath
+		let key = lockPath.map { "file:" + $0 } ?? "mem:\(ObjectIdentifier(self))"
 		await KeyWrapLockRegistry.shared.acquire(key)
 		let fileHandle: FileLockHandle?
 		do {
-			fileHandle = if let lockPath = keyWrapLockPath { try await acquireFileLock(lockPath) } else { nil }
+			fileHandle = if let lockPath { try await acquireFileLock(lockPath) } else { nil }
 		} catch {
 			await KeyWrapLockRegistry.shared.release(key)
 			throw error

@@ -801,6 +801,55 @@ private func makeLegacyV1Store(
 		#endif
 	}
 
+	@Test func symlinkedDatabaseSharesKeyWrapLockAndSerializes() async throws {
+		#expect(try memStore().keyWrapLockPath == nil)
+
+		#if !os(Windows)
+			let dir = NSTemporaryDirectory() + "vault-keylock-symlink-\(UUID().uuidString)"
+			try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+			defer { try? FileManager.default.removeItem(atPath: dir) }
+
+			for disableKeystore in [true, false] {
+				let realDb = dir + "/vault-\(disableKeystore).db"
+				let aliasDb = dir + "/alias-\(disableKeystore).db"
+				let ks = MemKeyStore()
+				let leg = try await makeLegacyV1Store(path: realDb, keystore: ks)
+				leg.store.close()
+				try FileManager.default.createSymbolicLink(atPath: aliasDb, withDestinationPath: realDb)
+				ks.getDelayNs = 30_000_000
+				ks.putDelayNs = 30_000_000
+
+				let realStore = try Store(path: realDb)
+				let aliasStore = try Store(path: aliasDb)
+				defer { realStore.close(); aliasStore.close() }
+
+				let realLock = try #require(realStore.keyWrapLockPath)
+				let aliasLock = try #require(aliasStore.keyWrapLockPath)
+				#expect(realLock == aliasLock)
+				#expect(realLock.hasSuffix("/vault-\(disableKeystore).db.keylock"))
+
+				async let up = VaultEngine.pqUpgrade(store: aliasStore, password: pw, keystore: ks)
+				async let rw = VaultEngine.setKeystore(store: realStore, password: pw, enable: !disableKeystore, keystore: ks)
+				let (upRes, rwRes) = try await (up, rw)
+				#expect(rwRes == (disableKeystore ? "none" : ks.name))
+				let unlocked = try await VaultEngine.unlock(
+					store: realStore, password: pw, keystore: disableKeystore ? nil : ks)
+				#expect(await unlocked.publicKeys.devicePq?.base64 == upRes.devicePqPub)
+				#expect(try realStore.meta("devicePqPub") == upRes.devicePqPub)
+				let m = try AuthLog.replay(try realStore.authLog(), expectedVaultId: leg.vaultId)
+				#expect(m.members[leg.userId]?.devices[leg.deviceId]?.pqPub == upRes.devicePqPub)
+			}
+
+			// Unlinked / non-existent DB path still falls back cleanly to a deterministic lock path.
+			let goneDb = dir + "/gone.db"
+			let goneStore = try Store(path: goneDb)
+			try FileManager.default.removeItem(atPath: goneDb)
+			let goneLock = try #require(goneStore.keyWrapLockPath)
+			#expect(goneLock.hasSuffix("/gone.db.keylock"))
+			goneStore.close()
+		#endif
+	}
+
 	@Test func v2EpochAndSelfGrantRecoveryRoundTripAndContextRejection() async throws {
 		let store = try memStore()
 		let initRes = try await VaultEngine.initialize(store: store, password: pw, kdf: fastKdf)
