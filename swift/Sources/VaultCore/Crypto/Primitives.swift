@@ -6,6 +6,7 @@ import Foundation
 
 public enum VaultCryptoError: Error, Sendable, Equatable {
 	case invalidKey
+	case invalidEnvelope
 	case authenticationFailed
 	case unsupportedKdf(String)
 }
@@ -13,6 +14,12 @@ public enum VaultCryptoError: Error, Sendable, Equatable {
 public struct KeyPairRaw: Sendable {
 	public let publicKey: Data  // raw 32 bytes
 	public let privateKey: Data  // raw 32-byte seed
+}
+
+public struct XWingKeyPair: Sendable, Equatable {
+	public let publicKey: Data  // raw 1216 bytes (ek_MLKEM768 || pk_X25519)
+	public let privateKey: Data  // 64-byte integrityCheckedRepresentation (seed || SHA3-256(pk))
+	public let seed: Data  // 32-byte seedRepresentation
 }
 
 public struct AeadBox: Sendable, Equatable {
@@ -56,6 +63,42 @@ public enum VaultCrypto {
 
 	public static func sha256(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
 	public static func sha256(_ s: String) -> Data { sha256(Data(s.utf8)) }
+
+	public static let xWingPublicKeySize = 1216
+	public static let xWingPrivateKeySize = 64  // integrityCheckedRepresentation (32 B seed || 32 B SHA3-256(pk))
+	public static let xWingSeedSize = 32
+	public static let xWingCiphertextSize = 1120
+
+	public static func generateXWing() throws -> XWingKeyPair {
+		let k = try XWingMLKEM768X25519.PrivateKey.generate()
+		return XWingKeyPair(
+			publicKey: k.publicKey.rawRepresentation,
+			privateKey: k.integrityCheckedRepresentation,
+			seed: k.seedRepresentation)
+	}
+
+	public static func xWingKeyPair(fromSeed seed: Data) throws -> XWingKeyPair {
+		guard seed.count == xWingSeedSize else { throw VaultCryptoError.invalidKey }
+		do {
+			let k = try XWingMLKEM768X25519.PrivateKey(seedRepresentation: seed, publicKey: nil)
+			return XWingKeyPair(
+				publicKey: k.publicKey.rawRepresentation,
+				privateKey: k.integrityCheckedRepresentation,
+				seed: k.seedRepresentation)
+		} catch {
+			throw VaultCryptoError.invalidKey
+		}
+	}
+
+	public static func xWingPublicKey(fromIntegrityChecked priv: Data) throws -> Data {
+		guard priv.count == xWingPrivateKeySize else { throw VaultCryptoError.invalidKey }
+		do {
+			let k = try XWingMLKEM768X25519.PrivateKey(integrityCheckedRepresentation: priv)
+			return k.publicKey.rawRepresentation
+		} catch {
+			throw VaultCryptoError.invalidKey
+		}
+	}
 
 	public static func generateX25519() -> KeyPairRaw {
 		let k = Curve25519.KeyAgreement.PrivateKey()
@@ -156,8 +199,71 @@ public struct SealedBox: Sendable, Equatable {
 	public var tag: Data
 }
 
+// Context bound into HKDF `info` for every v2 X-Wing sealed box so boxes from one
+// purpose, vault, recipient, or epoch cannot be substituted into another.
+public struct SealContext: Sendable, Equatable {
+	public enum Purpose: String, Sendable, Equatable, CaseIterable {
+		case epoch
+		case grant
+		case userPriv
+		case recovery
+		case backup
+	}
+
+	public static let domainPrefix = Data("credvault/seal/v2".utf8)
+
+	public var purpose: Purpose
+	public var vaultId: String
+	public var recipientId: String
+	public var epoch: UInt64
+
+	public init(purpose: Purpose, vaultId: String, recipientId: String, epoch: UInt64) {
+		self.purpose = purpose
+		self.vaultId = vaultId
+		self.recipientId = recipientId
+		self.epoch = epoch
+	}
+
+	// "credvault/seal/v2" || lp(purpose) || lp(vaultId) || lp(recipientId) || uint64_be(epoch)
+	// where lp(s) = uint32_be(byteLength(utf8(s))) || utf8(s).
+	public func encode() -> Data {
+		let pBytes = Data(purpose.rawValue.utf8)
+		let vBytes = Data(vaultId.utf8)
+		let rBytes = Data(recipientId.utf8)
+		var out = Data()
+		out.reserveCapacity(
+			Self.domainPrefix.count + 4 + pBytes.count + 4 + vBytes.count + 4 + rBytes.count + 8)
+		out.append(Self.domainPrefix)
+		appendLengthPrefixed(pBytes, to: &out)
+		appendLengthPrefixed(vBytes, to: &out)
+		appendLengthPrefixed(rBytes, to: &out)
+		var epochBE = epoch.bigEndian
+		withUnsafeBytes(of: &epochBE) { out.append(contentsOf: $0) }
+		return out
+	}
+
+	public static func encode(
+		purpose: Purpose, vaultId: String, recipientId: String, epoch: UInt64
+	) -> Data {
+		SealContext(purpose: purpose, vaultId: vaultId, recipientId: recipientId, epoch: epoch).encode()
+	}
+
+	private func appendLengthPrefixed(_ bytes: Data, to out: inout Data) {
+		precondition(bytes.count <= Int(UInt32.max))
+		var lenBE = UInt32(bytes.count).bigEndian
+		withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
+		out.append(bytes)
+	}
+}
+
 public enum SealedBoxes {
 	static let info = "credvault/seal/v1"
+
+	public static let v2Version: UInt8 = 0x02
+	public static let v2EncapSize = VaultCrypto.xWingCiphertextSize  // 1120
+	public static let v2IVSize = 12
+	public static let v2TagSize = 16
+	public static let v2MinEnvelopeSize = 1 + v2EncapSize + v2IVSize + v2TagSize  // 1149
 
 	public static func seal(_ plain: Data, to recipientPub: Data) throws -> SealedBox {
 		let eph = VaultCrypto.generateX25519()
@@ -175,5 +281,100 @@ public enum SealedBoxes {
 		let wrap = VaultCrypto.hkdf(ikm: shared, salt: box.ephPub + pub, info: info, length: 32)
 		return try VaultCrypto.aeadDecrypt(
 			key: wrap, box: AeadBox(iv: box.iv, ct: box.ct, tag: box.tag), aad: box.ephPub)
+	}
+
+	// Sealed box v2 (X-Wing ML-KEM-768 + X25519 -> HKDF-SHA256 -> AES-256-GCM).
+	// Envelope layout: 0x02 || encap(1120) || iv(12) || tag(16) || ct(N).
+	public static func sealV2(_ plain: Data, to recipientPub: Data, context: SealContext) throws -> Data {
+		guard recipientPub.count == VaultCrypto.xWingPublicKeySize else {
+			throw VaultCryptoError.invalidKey
+		}
+		let pubKey: XWingMLKEM768X25519.PublicKey
+		let encapResult: KEM.EncapsulationResult
+		do {
+			pubKey = try XWingMLKEM768X25519.PublicKey(rawRepresentation: recipientPub)
+			encapResult = try pubKey.encapsulate()
+		} catch {
+			throw VaultCryptoError.invalidKey
+		}
+		let encap = encapResult.encapsulated
+		guard encap.count == v2EncapSize else { throw VaultCryptoError.invalidKey }
+
+		var shared = encapResult.sharedSecret.withUnsafeBytes { Data($0) }
+		defer { SecureBytes.wipe(&shared) }
+
+		var salt = Data()
+		salt.reserveCapacity(encap.count + recipientPub.count)
+		salt.append(encap)
+		salt.append(recipientPub)
+
+		var wrap = VaultCrypto.hkdf(ikm: shared, salt: salt, info: context.encode(), length: 32)
+		defer { SecureBytes.wipe(&wrap) }
+
+		var aad = Data()
+		aad.reserveCapacity(1 + encap.count)
+		aad.append(v2Version)
+		aad.append(encap)
+
+		let box = try VaultCrypto.aeadEncrypt(key: wrap, plaintext: plain, aad: aad)
+
+		var envelope = Data()
+		envelope.reserveCapacity(v2MinEnvelopeSize + box.ct.count)
+		envelope.append(v2Version)
+		envelope.append(encap)
+		envelope.append(box.iv)
+		envelope.append(box.tag)
+		envelope.append(box.ct)
+		return envelope
+	}
+
+	public static func unsealV2(_ envelope: Data, priv: Data, context: SealContext) throws -> Data {
+		guard envelope.count >= v2MinEnvelopeSize else { throw VaultCryptoError.invalidEnvelope }
+		let base = envelope.startIndex
+		guard envelope[base] == v2Version else { throw VaultCryptoError.invalidEnvelope }
+		guard priv.count == VaultCrypto.xWingPrivateKeySize else { throw VaultCryptoError.invalidKey }
+
+		let privKey: XWingMLKEM768X25519.PrivateKey
+		do {
+			privKey = try XWingMLKEM768X25519.PrivateKey(integrityCheckedRepresentation: priv)
+		} catch {
+			throw VaultCryptoError.invalidKey
+		}
+
+		let encapStart = base + 1
+		let ivStart = encapStart + v2EncapSize
+		let tagStart = ivStart + v2IVSize
+		let ctStart = tagStart + v2TagSize
+
+		let encap = Data(envelope[encapStart..<ivStart])
+		let iv = Data(envelope[ivStart..<tagStart])
+		let tag = Data(envelope[tagStart..<ctStart])
+		let ct = Data(envelope[ctStart..<envelope.endIndex])
+
+		let sharedKey: SymmetricKey
+		do {
+			sharedKey = try privKey.decapsulate(encap)
+		} catch {
+			throw VaultCryptoError.authenticationFailed
+		}
+		var shared = sharedKey.withUnsafeBytes { Data($0) }
+		defer { SecureBytes.wipe(&shared) }
+
+		let recipientPub = privKey.publicKey.rawRepresentation
+		var salt = Data()
+		salt.reserveCapacity(encap.count + recipientPub.count)
+		salt.append(encap)
+		salt.append(recipientPub)
+
+		var wrap = VaultCrypto.hkdf(ikm: shared, salt: salt, info: context.encode(), length: 32)
+		defer { SecureBytes.wipe(&wrap) }
+
+		var aad = Data()
+		aad.reserveCapacity(1 + encap.count)
+		aad.append(v2Version)
+		aad.append(encap)
+
+		return try VaultCrypto.aeadDecrypt(
+			key: wrap, box: AeadBox(iv: iv, ct: ct, tag: tag), aad: aad)
 	}
 }

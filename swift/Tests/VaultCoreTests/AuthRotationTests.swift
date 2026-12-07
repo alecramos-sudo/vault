@@ -162,7 +162,7 @@ private func jsonEqual(_ a: JSONValue, _ b: JSONValue) -> Bool { a.stringify() =
 			for d in devs {
 				let pub = r.at("encPub").str(d.key)
 				let g = rec.grants[pub]!
-				let key = try SealedBoxes.unseal(g.sealedBox, priv: b64(d.value.string!), pub: b64(pub))
+				let key = try SealedBoxes.unseal(g.sealedBox!, priv: b64(d.value.string!), pub: b64(pub))
 				#expect(Rotation.keyCommit(key) == rec.keyCommit)
 				checked += 1
 			}

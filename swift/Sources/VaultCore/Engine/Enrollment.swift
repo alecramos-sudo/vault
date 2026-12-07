@@ -130,7 +130,8 @@ extension VaultEngine {
 		}
 		let sas = Self.sas(enrollerKey, Data(base64: deviceSignPubB64))
 
-		let up = try JSONValue.parse(try SealedBoxes.unseal(token.userPriv.sealedBox, priv: deviceEnc, pub: deviceEncPub))
+		guard let userPrivBox = token.userPriv.sealedBox else { throw VaultCryptoError.invalidEnvelope }
+		let up = try JSONValue.parse(try SealedBoxes.unseal(userPrivBox, priv: deviceEnc, pub: deviceEncPub))
 		let userSign = Data(base64: up["userSign"]?.string ?? ""), userEnc = Data(base64: up["userEnc"]?.string ?? "")
 
 		let proof = try proveDevice(token.authLog, userId: token.userId, deviceId: deviceId, signPriv: SecureBytes(deviceSign))
@@ -328,8 +329,8 @@ extension VaultEngine {
 		guard let g = try verifiedLocalGrant(Self.recoveryPrincipal(target), m) else {
 			throw VaultError.notFound("no recovery grant for \(target) (have they synced since escrow was enabled?)")
 		}
-		guard let sj = try? JSONValue.parse(g.wrapped), let sg = SealedGrant(json: sj),
-			let pt = try? SealedBoxes.unseal(sg.sealedBox, priv: Data(base64: orgPrivate), pub: Data(base64: org.wrapped))
+		guard let sj = try? JSONValue.parse(g.wrapped), let sg = SealedGrant(json: sj), let box = sg.sealedBox,
+			let pt = try? SealedBoxes.unseal(box, priv: Data(base64: orgPrivate), pub: Data(base64: org.wrapped))
 		else { throw VaultError.notAuthorized("recovery failed: org key does not match, or the grant is corrupt") }
 		return String(decoding: pt, as: UTF8.self)
 	}
