@@ -12,6 +12,18 @@ public struct PrivKeys: Sendable {
 	public let userEnc: SecureBytes
 	public let deviceSign: SecureBytes
 	public let deviceEnc: SecureBytes
+	public let devicePq: SecureBytes?
+
+	public init(
+		userSign: SecureBytes, userEnc: SecureBytes, deviceSign: SecureBytes, deviceEnc: SecureBytes,
+		devicePq: SecureBytes? = nil
+	) {
+		self.userSign = userSign
+		self.userEnc = userEnc
+		self.deviceSign = deviceSign
+		self.deviceEnc = deviceEnc
+		self.devicePq = devicePq
+	}
 }
 
 public struct PubKeys: Sendable {
@@ -19,6 +31,18 @@ public struct PubKeys: Sendable {
 	public let userEnc: Data
 	public let deviceSign: Data
 	public let deviceEnc: Data
+	public let devicePq: Data?
+
+	public init(
+		userSign: Data, userEnc: Data, deviceSign: Data, deviceEnc: Data,
+		devicePq: Data? = nil
+	) {
+		self.userSign = userSign
+		self.userEnc = userEnc
+		self.deviceSign = deviceSign
+		self.deviceEnc = deviceEnc
+		self.devicePq = devicePq
+	}
 }
 
 public struct InitResult: Sendable, Equatable {
@@ -85,8 +109,26 @@ public actor VaultEngine {
 	// MARK: - at-rest private-key sealing
 
 	static func sealPriv(_ p: [(String, Data)], under key: Data) throws -> String {
-		let json = JSONValue.object(p.map { JSONMember($0.0, .string($0.1.base64)) }).serialized()
+		var json = JSONValue.object(p.map { JSONMember($0.0, .string($0.1.base64)) }).serialized()
+		defer { SecureBytes.wipe(&json) }
 		return VaultCrypto.encodeBox(try VaultCrypto.aeadEncrypt(key: key, plaintext: json)).json.stringify()
+	}
+
+	static func sealPriv(_ priv: PrivKeys, under key: Data) throws -> String {
+		var us = priv.userSign.data, ue = priv.userEnc.data, ds = priv.deviceSign.data, de = priv.deviceEnc.data
+		var pq = priv.devicePq?.data
+		defer {
+			SecureBytes.wipe(&us)
+			SecureBytes.wipe(&ue)
+			SecureBytes.wipe(&ds)
+			SecureBytes.wipe(&de)
+			if pq != nil { SecureBytes.wipe(&pq!) }
+		}
+		var pairs: [(String, Data)] = [
+			("userSign", us), ("userEnc", ue), ("deviceSign", ds), ("deviceEnc", de),
+		]
+		if let pq { pairs.append(("devicePq", pq)) }
+		return try sealPriv(pairs, under: key)
 	}
 
 	static func openPriv(_ blob: String, key: Data) throws -> PrivKeys {
@@ -98,9 +140,20 @@ public actor VaultEngine {
 		guard let o = try? JSONValue.parse(pt), let us = o["userSign"]?.string, let ue = o["userEnc"]?.string,
 			let ds = o["deviceSign"]?.string, let de = o["deviceEnc"]?.string
 		else { throw VaultError.corrupt("encPrivKeys") }
+		var pqKey: SecureBytes?
+		if let pqField = o["devicePq"] {
+			guard let pqB64 = pqField.string else { throw VaultError.corrupt("encPrivKeys") }
+			var pqRaw = Data(base64: pqB64)
+			defer { SecureBytes.wipe(&pqRaw) }
+			guard pqRaw.count == VaultCrypto.xWingPrivateKeySize, pqRaw.base64 == pqB64,
+				(try? VaultCrypto.xWingPublicKey(fromIntegrityChecked: pqRaw)) != nil
+			else { throw VaultError.corrupt("encPrivKeys") }
+			pqKey = SecureBytes(pqRaw)
+		}
 		return PrivKeys(
 			userSign: SecureBytes(Data(base64: us)), userEnc: SecureBytes(Data(base64: ue)),
-			deviceSign: SecureBytes(Data(base64: ds)), deviceEnc: SecureBytes(Data(base64: de)))
+			deviceSign: SecureBytes(Data(base64: ds)), deviceEnc: SecureBytes(Data(base64: de)),
+			devicePq: pqKey)
 	}
 
 	// MARK: - keystore second factor
@@ -174,26 +227,53 @@ public actor VaultEngine {
 		return s.role == .owner || s.role == .admin
 	}
 
-	static func recoverEpochKeys(_ rotations: [RotationRecord], pub: Data, priv: SecureBytes) -> [String: SecureBytes] {
+	static func recoverEpochKeys(
+		_ rotations: [RotationRecord], vaultId: String, deviceId: String,
+		pub: Data, priv: SecureBytes, pqPriv: SecureBytes? = nil
+	) -> [String: SecureBytes] {
 		var keys: [String: SecureBytes] = [:]
 		let pubB64 = pub.base64
 		for r in rotations {
+			if let pqPriv, let g = r.grants[deviceId], let env = g.v2Envelope {
+				let ctx = SealContext(purpose: .epoch, vaultId: vaultId, recipientId: deviceId, epoch: UInt64(r.epoch))
+				if var key = try? pqPriv.withData({ try SealedBoxes.unsealV2(env, priv: $0, context: ctx) }) {
+					defer { SecureBytes.wipe(&key) }
+					if Rotation.keyCommit(key) == r.keyCommit {
+						keys[r.keyCommit] = SecureBytes(key)
+						continue
+					}
+				}
+			}
 			guard let g = r.grants[pubB64], let box = g.sealedBox else { continue }
-			guard let key = try? priv.withData({ try SealedBoxes.unseal(box, priv: $0, pub: pub) }) else { continue }
+			guard var key = try? priv.withData({ try SealedBoxes.unseal(box, priv: $0, pub: pub) }) else { continue }
+			defer { SecureBytes.wipe(&key) }
 			if Rotation.keyCommit(key) == r.keyCommit { keys[r.keyCommit] = SecureBytes(key) }
 		}
 		return keys
 	}
 
 	// Vault keys captured at enrollment, sealed to this device (`selfEpochGrants`).
-	static func recoverSelfGrants(_ store: Store, pub: Data, priv: SecureBytes, into keys: inout [String: SecureBytes]) throws {
+	static func recoverSelfGrants(
+		_ store: Store, vaultId: String, deviceId: String,
+		pub: Data, priv: SecureBytes, pqPriv: SecureBytes? = nil,
+		into keys: inout [String: SecureBytes]
+	) throws {
 		guard let raw = try store.meta("selfEpochGrants"), let j = try? JSONValue.parse(raw), let ms = j.members else { return }
 		for m in ms where keys[m.key] == nil {
-			guard let g = SealedGrant(json: m.value), let box = g.sealedBox,
-				let key = try? priv.withData({ try SealedBoxes.unseal(box, priv: $0, pub: pub) }),
-				Rotation.keyCommit(key) == m.key
-			else { continue }
-			keys[m.key] = SecureBytes(key)
+			guard let g = SealedGrant(json: m.value) else { continue }
+			var key: Data?
+			switch g {
+			case .v1:
+				key = g.sealedBox.flatMap { box in try? priv.withData { try SealedBoxes.unseal(box, priv: $0, pub: pub) } }
+			case .v2:
+				if let pqPriv, let env = g.v2Envelope {
+					let ctx = SealContext(purpose: .grant, vaultId: vaultId, recipientId: deviceId, epoch: 0)
+					key = try? pqPriv.withData { try SealedBoxes.unsealV2(env, priv: $0, context: ctx) }
+				}
+			}
+			guard var k = key else { continue }
+			defer { SecureBytes.wipe(&k) }
+			if Rotation.keyCommit(k) == m.key { keys[m.key] = SecureBytes(k) }
 		}
 	}
 
@@ -211,6 +291,9 @@ public actor VaultEngine {
 		let userEnc = VaultCrypto.generateX25519()
 		let deviceSign = VaultCrypto.generateEd25519()
 		let deviceEnc = VaultCrypto.generateX25519()
+		let devicePq = try VaultCrypto.generateXWing()
+		var devicePqPriv = devicePq.privateKey
+		defer { SecureBytes.wipe(&devicePqPriv) }
 		let userSignS = SecureBytes(userSign.privateKey)
 		let deviceSignS = SecureBytes(deviceSign.privateKey)
 
@@ -227,7 +310,10 @@ public actor VaultEngine {
 		chain.append(
 			try signedEntry(
 				chain,
-				.addDevice(userId: userId, deviceId: deviceId, deviceSignPub: deviceSign.publicKey.base64, deviceEncPub: deviceEnc.publicKey.base64),
+				.addDevice(
+					userId: userId, deviceId: deviceId, deviceSignPub: deviceSign.publicKey.base64,
+					deviceEncPub: deviceEnc.publicKey.base64, devicePqPub: devicePq.publicKey.base64,
+					createdAtMs: now()),
 				signerId: userId, kind: .user, priv: userSignS))
 		chain.append(
 			try signedEntry(chain, .proveDevice(userId: userId, deviceId: deviceId), signerId: deviceId, kind: .device, priv: deviceSignS))
@@ -253,6 +339,7 @@ public actor VaultEngine {
 				[
 					("userSign", userSign.privateKey), ("userEnc", userEnc.privateKey),
 					("deviceSign", deviceSign.privateKey), ("deviceEnc", deviceEnc.privateKey),
+					("devicePq", devicePqPriv),
 				], under: $0)
 		}
 
@@ -265,6 +352,7 @@ public actor VaultEngine {
 			try store.setMeta("userEncPub", userEnc.publicKey.base64)
 			try store.setMeta("deviceSignPub", deviceSign.publicKey.base64)
 			try store.setMeta("deviceEncPub", deviceEnc.publicKey.base64)
+			try store.setMeta("devicePqPub", devicePq.publicKey.base64)
 			try store.setMeta("keystoreProvider", wrapMeta.provider)
 			try store.setMeta("keystoreId", wrapMeta.id)
 			try store.setMeta("keystoreKeyMode", wrapMeta.keyMode)
@@ -290,13 +378,28 @@ public actor VaultEngine {
 		let priv: PrivKeys
 		do {
 			priv = try wrap.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) }
+		} catch let err as VaultError {
+			throw err
 		} catch {
 			throw VaultError.incorrectPassphrase
 		}
 
+		let devicePqPubMeta = try store.meta("devicePqPub")
+		var devicePqPub: Data?
+		if let pqPriv = priv.devicePq {
+			let derivedPub = try pqPriv.withData { try VaultCrypto.xWingPublicKey(fromIntegrityChecked: $0) }
+			if let metaPq = devicePqPubMeta {
+				guard metaPq == derivedPub.base64 else { throw VaultError.corrupt("devicePqPub") }
+			}
+			devicePqPub = derivedPub
+		} else if devicePqPubMeta != nil {
+			throw VaultError.corrupt("missing devicePq private key")
+		}
+
 		let pub = PubKeys(
 			userSign: Data(base64: try requireMeta(store, "userSignPub")), userEnc: Data(base64: try requireMeta(store, "userEncPub")),
-			deviceSign: Data(base64: try requireMeta(store, "deviceSignPub")), deviceEnc: Data(base64: try requireMeta(store, "deviceEncPub")))
+			deviceSign: Data(base64: try requireMeta(store, "deviceSignPub")), deviceEnc: Data(base64: try requireMeta(store, "deviceEncPub")),
+			devicePq: devicePqPub)
 		let vaultId = try requireMeta(store, "vaultId")
 		let userId = try requireMeta(store, "userId")
 		let deviceId = try requireMeta(store, "deviceId")
@@ -305,8 +408,12 @@ public actor VaultEngine {
 		let role = AuthLog.activeDeviceMember(membership, deviceId)?.role ?? .member
 
 		let stored = try store.rotations().compactMap { RotationRecord.parse($0) }
-		var keys = recoverEpochKeys(stored.filter { Rotation.verifiable($0, membership) }, pub: pub.deviceEnc, priv: priv.deviceEnc)
-		try recoverSelfGrants(store, pub: pub.deviceEnc, priv: priv.deviceEnc, into: &keys)
+		var keys = recoverEpochKeys(
+			stored.filter { Rotation.verifiable($0, membership) },
+			vaultId: vaultId, deviceId: deviceId, pub: pub.deviceEnc, priv: priv.deviceEnc, pqPriv: priv.devicePq)
+		try recoverSelfGrants(
+			store, vaultId: vaultId, deviceId: deviceId, pub: pub.deviceEnc, priv: priv.deviceEnc, pqPriv: priv.devicePq,
+			into: &keys)
 		let win = Rotation.winner(stored.filter { Rotation.authentic($0, membership) })
 
 		let engine = VaultEngine(
@@ -323,8 +430,12 @@ public actor VaultEngine {
 		let membership = try known ?? AuthLog.replay(try store.authLog(), expectedVaultId: vaultId)
 		// Recompute the key set from scratch so a key whose rotation is no longer
 		// valid is dropped.
-		var fresh = Self.recoverEpochKeys(try signatureVerifiedRotations(membership), pub: pub.deviceEnc, priv: priv.deviceEnc)
-		try Self.recoverSelfGrants(store, pub: pub.deviceEnc, priv: priv.deviceEnc, into: &fresh)
+		var fresh = Self.recoverEpochKeys(
+			try signatureVerifiedRotations(membership),
+			vaultId: vaultId, deviceId: deviceId, pub: pub.deviceEnc, priv: priv.deviceEnc, pqPriv: priv.devicePq)
+		try Self.recoverSelfGrants(
+			store, vaultId: vaultId, deviceId: deviceId, pub: pub.deviceEnc, priv: priv.deviceEnc, pqPriv: priv.devicePq,
+			into: &fresh)
 		keys = fresh
 		if let win = Rotation.winner(try activeAdminRotations(membership)) {
 			currentEpoch = win.epoch

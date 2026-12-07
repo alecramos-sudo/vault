@@ -36,6 +36,14 @@ extension Data {
 
 	public var base64: String { base64EncodedString() }
 
+	// Append `uint32_be(bytes.count) || bytes` for strictly injective domain framing.
+	public mutating func appendLengthPrefixed(_ bytes: Data) {
+		precondition(bytes.count <= Int(UInt32.max))
+		var lenBE = UInt32(bytes.count).bigEndian
+		Swift.withUnsafeBytes(of: &lenBE) { append(contentsOf: $0) }
+		append(bytes)
+	}
+
 	// Lenient base64 decode matching Node's `Buffer.from(s, "base64")`: accepts the
 	// standard and URL-safe alphabets, ignores whitespace/unknown characters,
 	// tolerates missing padding, and stops at the first `=`.

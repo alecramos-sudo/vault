@@ -234,9 +234,9 @@ public struct SealContext: Sendable, Equatable {
 		out.reserveCapacity(
 			Self.domainPrefix.count + 4 + pBytes.count + 4 + vBytes.count + 4 + rBytes.count + 8)
 		out.append(Self.domainPrefix)
-		appendLengthPrefixed(pBytes, to: &out)
-		appendLengthPrefixed(vBytes, to: &out)
-		appendLengthPrefixed(rBytes, to: &out)
+		out.appendLengthPrefixed(pBytes)
+		out.appendLengthPrefixed(vBytes)
+		out.appendLengthPrefixed(rBytes)
 		var epochBE = epoch.bigEndian
 		withUnsafeBytes(of: &epochBE) { out.append(contentsOf: $0) }
 		return out
@@ -246,13 +246,6 @@ public struct SealContext: Sendable, Equatable {
 		purpose: Purpose, vaultId: String, recipientId: String, epoch: UInt64
 	) -> Data {
 		SealContext(purpose: purpose, vaultId: vaultId, recipientId: recipientId, epoch: epoch).encode()
-	}
-
-	private func appendLengthPrefixed(_ bytes: Data, to out: inout Data) {
-		precondition(bytes.count <= Int(UInt32.max))
-		var lenBE = UInt32(bytes.count).bigEndian
-		withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
-		out.append(bytes)
 	}
 }
 

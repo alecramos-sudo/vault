@@ -72,6 +72,8 @@ public struct Clock: Sendable {
 		self.now = now
 	}
 
+	public func currentMillis() -> Int64 { now() }
+
 	public mutating func tick() -> HLC {
 		let phys = now()
 		if phys > lastMillis {
