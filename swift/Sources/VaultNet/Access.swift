@@ -1,5 +1,5 @@
 #if !os(Windows)  // VaultNet is empty on Windows (see Package.swift)
-import _CryptoExtras
+import CryptoExtras
 import Crypto
 import Foundation
 import VaultCore

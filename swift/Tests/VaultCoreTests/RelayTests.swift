@@ -1,5 +1,5 @@
 #if !os(Windows)  // macOS + Linux only (see Package.swift)
-import _CryptoExtras
+import CryptoExtras
 import Crypto
 import Foundation
 import Testing
