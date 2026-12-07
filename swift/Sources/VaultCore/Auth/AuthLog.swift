@@ -68,7 +68,7 @@ public struct EntryBody: Sendable, Equatable {
 	}
 
 	// Structural check of an entry body.
-	var wellFormed: Bool {
+	public var wellFormed: Bool {
 		guard case .object = raw, let t = type else { return false }
 		func s(_ k: String) -> Bool { str(k) != nil }
 		switch t {
@@ -78,7 +78,9 @@ public struct EntryBody: Sendable, Equatable {
 		case "add-device":
 			guard s("userId") && s("deviceId") && s("deviceSignPub") && s("deviceEncPub") else { return false }
 			if let pq = raw["devicePqPub"], pq.string == nil { return false }
-			if let ts = raw["createdAtMs"], (ts.int == nil || ts.int! < 0) { return false }
+			if let ts = raw["createdAtMs"] {
+				guard let n = ts.int, AuthLog.validCreatedAtMs(n) != nil else { return false }
+			}
 			return true
 		case "set-device-pq": return s("userId") && s("deviceId") && s("devicePqPub")
 		case "prove-device", "remove-device": return s("userId") && s("deviceId")
@@ -169,6 +171,14 @@ public struct Membership: Sendable {
 struct AuthError: Error { let message: String }
 
 public enum AuthLog {
+	// Upper bound matching JavaScript's Number.MAX_SAFE_INTEGER (2^53 - 1) so Swift
+	// and the Cloudflare Worker accept the exact same `createdAtMs` range.
+	public static let maxCreatedAtMs: Int64 = 9_007_199_254_740_991
+
+	public static func validCreatedAtMs(_ ms: Int64) -> Int64? {
+		(0...maxCreatedAtMs).contains(ms) ? ms : nil
+	}
+
 	// The bytes that are signed and hashed; parents sorted for canonical form.
 	public static func canonicalBytes(
 		parents: [String], body: EntryBody, signerId: String, signerKind: SignerKind
@@ -197,15 +207,16 @@ public enum AuthLog {
 
 	// Entries not referenced as a parent by any other entry.
 	public static func heads(_ all: [LogEntry]) -> [String] {
+		let entries = all.filter { $0.body.wellFormed }
 		var referenced = Set<String>()
-		for e in all { for p in e.parents { referenced.insert(p) } }
-		return all.map(entryHash).filter { !referenced.contains($0) }.jsSorted()
+		for e in entries { for p in e.parents { referenced.insert(p) } }
+		return entries.map(entryHash).filter { !referenced.contains($0) }.jsSorted()
 	}
 
 	// Deterministic topological sort: smallest hash among ready entries first.
 	public static func linearize(_ entries: [LogEntry]) -> [LogEntry] {
 		var byHash: [String: LogEntry] = [:]
-		for e in entries { byHash[entryHash(e)] = e }
+		for e in entries where e.body.wellFormed { byHash[entryHash(e)] = e }
 		var placed = Set<String>()
 		var order: [LogEntry] = []
 		while true {
@@ -243,6 +254,7 @@ public enum AuthLog {
 
 	private static func resolveSigner(_ state: Membership, _ e: LogEntry) throws -> String {
 		let b = e.body
+		guard b.wellFormed else { throw AuthError(message: "malformed") }
 		func need(_ k: String) throws -> String {
 			guard let v = b.str(k) else { throw AuthError(message: "malformed") }
 			return v
@@ -481,6 +493,7 @@ public enum AuthLog {
 	public static func admissible(_ candidates: [LogEntry], existing: [LogEntry], expectedVaultId: String?) -> [LogEntry] {
 		guard !candidates.isEmpty, let m = try? replay(existing + candidates, expectedVaultId: expectedVaultId) else { return [] }
 		return candidates.filter { e in
+			guard e.body.wellFormed else { return false }
 			let h = entryHash(e)
 			if m.appliedHashes.contains(h) { return true }
 			guard let t = e.body.type, !knownTypes.contains(t) else { return false }

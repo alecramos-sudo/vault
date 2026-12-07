@@ -313,7 +313,7 @@ public actor VaultEngine {
 				.addDevice(
 					userId: userId, deviceId: deviceId, deviceSignPub: deviceSign.publicKey.base64,
 					deviceEncPub: deviceEnc.publicKey.base64, devicePqPub: devicePq.publicKey.base64,
-					createdAtMs: now()),
+					createdAtMs: AuthLog.validCreatedAtMs(now())),
 				signerId: userId, kind: .user, priv: userSignS))
 		chain.append(
 			try signedEntry(chain, .proveDevice(userId: userId, deviceId: deviceId), signerId: deviceId, kind: .device, priv: deviceSignS))

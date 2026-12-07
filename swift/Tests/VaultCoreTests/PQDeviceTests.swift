@@ -257,12 +257,104 @@ private func makeLegacyV1Store(
 		// Malformed JSON shapes are rejected at parse
 		let malformed: [String] = [
 			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","devicePqPub":123},"signerId":"u","signerKind":"user","sig":"x"}"#,
+			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","devicePqPub":null},"signerId":"u","signerKind":"user","sig":"x"}"#,
 			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":-1},"signerId":"u","signerKind":"user","sig":"x"}"#,
+			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":9007199254740992},"signerId":"u","signerKind":"user","sig":"x"}"#,
 			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":"123"},"signerId":"u","signerKind":"user","sig":"x"}"#,
 			#"{"parents":[],"body":{"type":"set-device-pq","userId":"u","deviceId":"d"},"signerId":"d","signerKind":"device","sig":"x"}"#,
 		]
 		for raw in malformed {
 			#expect(LogEntry(json: try JSONValue.parse(raw)) == nil, "\(raw)")
+		}
+		// Boundary createdAtMs values (0 and 9_007_199_254_740_991) parse cleanly
+		for ts in [Int64(0), AuthLog.maxCreatedAtMs] {
+			let raw = #"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":\#(ts)},"signerId":"u","signerKind":"user","sig":"x"}"#
+			#expect(LogEntry(json: try JSONValue.parse(raw)) != nil)
+		}
+	}
+
+	@Test func typedImportRejectsMalformedPqAndOutOfRangeTimestamp() async throws {
+		let store = try memStore()
+		let initRes = try await VaultEngine.initialize(store: store, password: pw, kdf: fastKdf)
+		let engine = try await VaultEngine.unlock(store: store, password: pw)
+		let devSignPriv = await engine.priv.deviceSign.data
+
+		let newDevSign = VaultCrypto.generateEd25519(), newDevEnc = VaultCrypto.generateX25519()
+		let newDevId = AuthLog.deviceId(ofSignPub: newDevSign.publicKey.base64)
+		let currentHeads = AuthLog.heads(try store.authLog())
+
+		let nullPqBody = EntryBody(
+			raw: .obj([
+				"type": "add-device", "userId": .string(initRes.userId), "deviceId": .string(newDevId),
+				"deviceSignPub": .string(newDevSign.publicKey.base64), "deviceEncPub": .string(newDevEnc.publicKey.base64),
+				"devicePqPub": .null,
+			]))
+		let nullPqEntry = try AuthLog.makeEntry(
+			parents: currentHeads, body: nullPqBody, signerId: initRes.deviceId, signerKind: .device, signerPriv: devSignPriv)
+
+		let badTsEntry = try AuthLog.makeEntry(
+			parents: currentHeads,
+			body: .addDevice(
+				userId: initRes.userId, deviceId: newDevId, deviceSignPub: newDevSign.publicKey.base64,
+				deviceEncPub: newDevEnc.publicKey.base64, createdAtMs: AuthLog.maxCreatedAtMs + 1),
+			signerId: initRes.deviceId, signerKind: .device, signerPriv: devSignPriv)
+
+		let countBefore = try store.authCount()
+		let importedBad = try await engine.importAuthAndRotations([nullPqEntry, badTsEntry], [])
+		#expect(importedBad.auth == 0)
+		#expect(try store.authCount() == countBefore)
+
+		// Omitted devicePqPub remains valid on typed import
+		let omittedPqEntry = try AuthLog.makeEntry(
+			parents: currentHeads,
+			body: .addDevice(
+				userId: initRes.userId, deviceId: newDevId, deviceSignPub: newDevSign.publicKey.base64,
+				deviceEncPub: newDevEnc.publicKey.base64),
+			signerId: initRes.deviceId, signerKind: .device, signerPriv: devSignPriv)
+		let importedGood = try await engine.importAuthAndRotations([omittedPqEntry], [])
+		#expect(importedGood.auth == 1)
+		#expect(try store.authCount() == countBefore + 1)
+	}
+
+	@Test func outOfRangeClockOmitsCreatedAtMsAcrossEnrollmentPaths() async throws {
+		// initialize(now: { -1 }) succeeds (HLC clamps to 0), omits createdAtMs, and unlocks cleanly
+		let sInit = try memStore()
+		let rInit = try await VaultEngine.initialize(store: sInit, password: pw, kdf: fastKdf, now: { -1 })
+		let unlockedInit = try await VaultEngine.unlock(store: sInit, password: pw, now: { -1 })
+		let mInit = try await unlockedInit.membership()
+		#expect(mInit.members[rInit.userId]?.devices[rInit.deviceId]?.createdAtMs == nil)
+		try await unlockedInit.addItem(title: "ok", fields: [("k", "v")])
+
+		for badNow in [Int64(-1), AuthLog.maxCreatedAtMs + 1] {
+			let s1 = try memStore()
+			let r1 = try await VaultEngine.initialize(store: s1, password: pw, kdf: fastKdf)
+			let owner = try await VaultEngine.unlock(store: s1, password: pw, now: { badNow })
+
+			// deviceAdd with out-of-range clock omits createdAtMs and persists cleanly
+			let s2 = try memStore()
+			let a2 = try VaultEngine.authNewDevice(store: s2, password: pw, kdf: fastKdf)
+			let b2 = try await owner.deviceAdd(a2)
+			#expect(try AuthLog.replay(b2.authLog, expectedVaultId: r1.vaultId).members[r1.userId]?.pendingDevices[a2.deviceId]?.createdAtMs == nil)
+			_ = try await VaultEngine.deviceConfirm(store: s2, password: pw, token: b2)
+
+			// joinConfirm with out-of-range clock omits createdAtMs and activates cleanly
+			let sj = try memStore()
+			let inv = try VaultEngine.inviteInit(store: sj, password: pw, kdf: fastKdf)
+			let join = try await owner.shareVault(inv)
+			_ = try await VaultEngine.joinConfirm(store: sj, password: pw, token: join, now: { badNow })
+			let mj = try AuthLog.replay(try sj.authLog(), expectedVaultId: r1.vaultId)
+			#expect(mj.members[inv.userId]?.devices[inv.deviceId]?.createdAtMs == nil)
+
+			// recoverDevice with out-of-range clock omits createdAtMs and persists cleanly
+			let orgKey = try await owner.recoveryEnable()
+			for g in try s1.allGrants(teamId: r1.vaultId) { try sj.putGrant(teamId: r1.vaultId, g) }
+			for e in try sj.authLog() where e.body.type != "genesis" { try s1.appendAuthEntry(e) }
+			_ = try await VaultEngine.unlock(store: sj, password: pw)
+			for g in try sj.allGrants(teamId: r1.vaultId) { try s1.putGrant(teamId: r1.vaultId, g) }
+			let sr = try memStore()
+			let ar = try VaultEngine.authNewDevice(store: sr, password: pw, kdf: fastKdf)
+			let br = try await owner.recoverDevice(inv.userId, orgPrivate: orgKey, token: ar)
+			#expect(try AuthLog.replay(br.authLog, expectedVaultId: r1.vaultId).members[inv.userId]?.pendingDevices[ar.deviceId]?.createdAtMs == nil)
 		}
 	}
 

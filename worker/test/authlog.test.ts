@@ -667,6 +667,20 @@ test("add-device devicePqPub/createdAtMs and set-device-pq replay, rotation, for
 		},
 		{
 			parents: [],
+			body: {
+				type: "add-device",
+				userId: "u",
+				deviceId: "d",
+				deviceSignPub: "s",
+				deviceEncPub: "e",
+				createdAtMs: Number.MAX_SAFE_INTEGER + 1,
+			},
+			signerId: "u",
+			signerKind: "user",
+			sig: "x",
+		},
+		{
+			parents: [],
 			body: { type: "set-device-pq", userId: "u", deviceId: "d" },
 			signerId: "d",
 			signerKind: "device",
@@ -674,6 +688,26 @@ test("add-device devicePqPub/createdAtMs and set-device-pq replay, rotation, for
 		},
 	];
 	for (const s of badShapes) assert.equal(wellFormedEntry(s), false);
+	// Boundary createdAtMs values (0 and MAX_SAFE_INTEGER) are well-formed
+	for (const ts of [0, Number.MAX_SAFE_INTEGER]) {
+		assert.equal(
+			wellFormedEntry({
+				parents: [],
+				body: {
+					type: "add-device",
+					userId: "u",
+					deviceId: "d",
+					deviceSignPub: "s",
+					deviceEncPub: "e",
+					createdAtMs: ts,
+				},
+				signerId: "u",
+				signerKind: "user",
+				sig: "x",
+			}),
+			true,
+		);
+	}
 });
 
 test("forward-compat: unknown future entry signed by active device is admitted and does not break descendants", () => {

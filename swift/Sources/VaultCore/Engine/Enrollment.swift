@@ -144,7 +144,7 @@ extension VaultEngine {
 				chain,
 				.addDevice(
 					userId: userId, deviceId: a.deviceId, deviceSignPub: a.signPub,
-					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: clock.currentMillis()),
+					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: AuthLog.validCreatedAtMs(clock.currentMillis())),
 				signerId: deviceId, kind: .device, priv: priv.deviceSign))
 
 		var grants = OrderedMap<String, SealedGrant>()
@@ -393,7 +393,7 @@ extension VaultEngine {
 			token.authLog,
 			.addDevice(
 				userId: userId, deviceId: deviceId, deviceSignPub: deviceSignPub,
-				deviceEncPub: deviceEncPub, devicePqPub: localPqPubB64, createdAtMs: now()),
+				deviceEncPub: deviceEncPub, devicePqPub: localPqPubB64, createdAtMs: AuthLog.validCreatedAtMs(now())),
 			signerId: userId, kind: .user, priv: priv.userSign)
 		let proof = try proveDevice(token.authLog + [addDevice], userId: userId, deviceId: deviceId, signPriv: priv.deviceSign)
 		// replay skips rather than throws on a rejected entry: check the outcome.
@@ -500,7 +500,7 @@ extension VaultEngine {
 				try store.authLog(),
 				.addDevice(
 					userId: target, deviceId: a.deviceId, deviceSignPub: a.signPub,
-					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: clock.currentMillis()),
+					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: AuthLog.validCreatedAtMs(clock.currentMillis())),
 				signerId: deviceId, kind: .device, priv: priv.deviceSign))
 		var grants = OrderedMap<String, SealedGrant>()
 		for (commit, key) in keys.sorted(by: { jsLess($0.key, $1.key) }) {
