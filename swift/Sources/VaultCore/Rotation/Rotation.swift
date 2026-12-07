@@ -4,35 +4,62 @@ import Foundation
 // single-valued epoch chosen by a deterministic total order, so concurrent admin
 // rotations converge with no coordinator.
 
-public struct SealedGrant: Sendable, Equatable {
-	public var ephPub: String
-	public var iv: String
-	public var ct: String
-	public var tag: String
+public enum SealedGrant: Sendable, Equatable {
+	case v1(ephPub: String, iv: String, ct: String, tag: String)
+	case v2(box: String)
 
 	public init(_ b: SealedBox) {
-		ephPub = b.ephPub.base64
-		iv = b.iv.base64
-		ct = b.ct.base64
-		tag = b.tag.base64
+		self = .v1(ephPub: b.ephPub.base64, iv: b.iv.base64, ct: b.ct.base64, tag: b.tag.base64)
 	}
 
-	public var sealedBox: SealedBox {
-		SealedBox(ephPub: Data(base64: ephPub), iv: Data(base64: iv), ct: Data(base64: ct), tag: Data(base64: tag))
+	public init(v2Envelope envelope: Data) throws {
+		guard envelope.count >= SealedBoxes.v2MinEnvelopeSize,
+			envelope[envelope.startIndex] == SealedBoxes.v2Version
+		else { throw VaultCryptoError.invalidEnvelope }
+		self = .v2(box: envelope.base64)
+	}
+
+	public var sealedBox: SealedBox? {
+		guard case .v1(let ephPub, let iv, let ct, let tag) = self else { return nil }
+		return SealedBox(
+			ephPub: Data(base64: ephPub), iv: Data(base64: iv), ct: Data(base64: ct), tag: Data(base64: tag))
+	}
+
+	public var v2Envelope: Data? {
+		guard case .v2(let box) = self else { return nil }
+		return Data(base64: box)
 	}
 
 	public var json: JSONValue {
-		.obj(["ephPub": .string(ephPub), "iv": .string(iv), "ct": .string(ct), "tag": .string(tag)])
+		switch self {
+		case .v1(let ephPub, let iv, let ct, let tag):
+			return .obj(["ephPub": .string(ephPub), "iv": .string(iv), "ct": .string(ct), "tag": .string(tag)])
+		case .v2(let box):
+			return .obj(["v": .int(2), "box": .string(box)])
+		}
 	}
 
 	public init?(json: JSONValue) {
+		guard case .object(let members) = json else { return nil }
+		if let v = json["v"] {
+			guard case .int(2) = v,
+				members.count == 2,
+				members[0].key == "v",
+				members[1].key == "box",
+				let box = members[1].value.string
+			else { return nil }
+			let raw = Data(base64: box)
+			guard raw.base64 == box,
+				raw.count >= SealedBoxes.v2MinEnvelopeSize,
+				raw[raw.startIndex] == SealedBoxes.v2Version
+			else { return nil }
+			self = .v2(box: box)
+			return
+		}
 		guard let e = json["ephPub"]?.string, let i = json["iv"]?.string, let c = json["ct"]?.string,
 			let t = json["tag"]?.string
 		else { return nil }
-		ephPub = e
-		iv = i
-		ct = c
-		tag = t
+		self = .v1(ephPub: e, iv: i, ct: c, tag: t)
 	}
 }
 

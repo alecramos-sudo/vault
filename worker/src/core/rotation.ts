@@ -8,25 +8,58 @@ import { compareEncoded } from "./hlc.ts";
 import type { SealedBox } from "./sealedbox.ts";
 import { rotationId } from "./wire.ts";
 
+export const SEALED_V2_VERSION = 0x02;
+export const SEALED_V2_MIN_ENVELOPE_BYTES = 1149; // 1 (ver) + 1120 (encap) + 12 (iv) + 16 (tag)
+
 // A sealed grant of an epoch key, serialized for transport (base64 fields).
-export type SealedGrant = {
+// v1: {"ephPub","iv","ct","tag"} (no "v" field, preserved for v1 canonical signatures).
+// v2: {"v":2,"box":"<base64(0x02 || encap || iv || tag || ct)>"} (exact key order ["v","box"]).
+export type SealedGrantV1 = {
 	ephPub: string;
 	iv: string;
 	ct: string;
 	tag: string;
 };
 
+export type SealedGrantV2 = {
+	v: 2;
+	box: string;
+};
+
+export type SealedGrant = SealedGrantV1 | SealedGrantV2;
+
+export const isSealedGrantV2 = (g: SealedGrant): g is SealedGrantV2 => "v" in g && g.v === 2;
+
 // A SealedBox is an AeadBox plus an ephemeral pubkey, so its base64 form is the
 // shared encodeBox shape with ephPub alongside.
-export const encodeGrant = (b: SealedBox): SealedGrant => ({
+export const encodeGrant = (b: SealedBox): SealedGrantV1 => ({
 	ephPub: b.ephPub.toString("base64"),
 	...encodeBox(b),
 });
 
-export const decodeGrant = (g: SealedGrant): SealedBox => ({
+export const decodeGrant = (g: SealedGrantV1): SealedBox => ({
 	ephPub: Buffer.from(g.ephPub, "base64"),
 	...decodeBox(g),
 });
+
+export const encodeGrantV2 = (envelope: Buffer): SealedGrantV2 => {
+	if (envelope.length < SEALED_V2_MIN_ENVELOPE_BYTES || envelope[0] !== SEALED_V2_VERSION) {
+		throw new Error("invalid v2 sealed envelope");
+	}
+	return { v: 2, box: envelope.toString("base64") };
+};
+
+export const decodeGrantV2 = (g: SealedGrantV2): Buffer => {
+	const raw = Buffer.from(g.box, "base64");
+	if (
+		raw.toString("base64") !== g.box ||
+		raw.length < SEALED_V2_MIN_ENVELOPE_BYTES ||
+		raw[0] !== SEALED_V2_VERSION
+	) {
+		throw new Error("invalid v2 sealed grant");
+	}
+	return raw;
+};
 
 export type RotationRecord = {
 	epoch: number;
@@ -84,13 +117,23 @@ export const verifyRotation = (r: RotationRecord, signerPub: Buffer): boolean =>
 // validly signed record with e.g. `grants: null` would otherwise throw deep in
 // key recovery and fail unlock() on every replica.
 const isStr = (v: unknown): v is string => typeof v === "string";
-const wellFormedGrant = (g: unknown): boolean =>
-	!!g &&
-	typeof g === "object" &&
-	isStr((g as SealedGrant).ephPub) &&
-	isStr((g as SealedGrant).iv) &&
-	isStr((g as SealedGrant).ct) &&
-	isStr((g as SealedGrant).tag);
+
+export const wellFormedGrant = (g: unknown): g is SealedGrant => {
+	if (!g || typeof g !== "object" || Array.isArray(g)) return false;
+	const o = g as Record<string, unknown>;
+	if (!Object.hasOwn(o, "v")) {
+		return isStr(o.ephPub) && isStr(o.iv) && isStr(o.ct) && isStr(o.tag);
+	}
+	if (o.v !== 2 || !isStr(o.box)) return false;
+	const keys = Object.keys(o);
+	if (keys.length !== 2 || keys[0] !== "v" || keys[1] !== "box") return false;
+	const raw = Buffer.from(o.box, "base64");
+	return (
+		raw.toString("base64") === o.box &&
+		raw.length >= SEALED_V2_MIN_ENVELOPE_BYTES &&
+		raw[0] === SEALED_V2_VERSION
+	);
+};
 
 export const wellFormedRotation = (r: RotationRecord): boolean =>
 	!!r &&

@@ -178,8 +178,8 @@ public actor VaultEngine {
 		var keys: [String: SecureBytes] = [:]
 		let pubB64 = pub.base64
 		for r in rotations {
-			guard let g = r.grants[pubB64] else { continue }
-			guard let key = try? priv.withData({ try SealedBoxes.unseal(g.sealedBox, priv: $0, pub: pub) }) else { continue }
+			guard let g = r.grants[pubB64], let box = g.sealedBox else { continue }
+			guard let key = try? priv.withData({ try SealedBoxes.unseal(box, priv: $0, pub: pub) }) else { continue }
 			if Rotation.keyCommit(key) == r.keyCommit { keys[r.keyCommit] = SecureBytes(key) }
 		}
 		return keys
@@ -189,8 +189,8 @@ public actor VaultEngine {
 	static func recoverSelfGrants(_ store: Store, pub: Data, priv: SecureBytes, into keys: inout [String: SecureBytes]) throws {
 		guard let raw = try store.meta("selfEpochGrants"), let j = try? JSONValue.parse(raw), let ms = j.members else { return }
 		for m in ms where keys[m.key] == nil {
-			guard let g = SealedGrant(json: m.value),
-				let key = try? priv.withData({ try SealedBoxes.unseal(g.sealedBox, priv: $0, pub: pub) }),
+			guard let g = SealedGrant(json: m.value), let box = g.sealedBox,
+				let key = try? priv.withData({ try SealedBoxes.unseal(box, priv: $0, pub: pub) }),
 				Rotation.keyCommit(key) == m.key
 			else { continue }
 			keys[m.key] = SecureBytes(key)
