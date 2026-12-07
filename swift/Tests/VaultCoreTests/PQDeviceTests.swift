@@ -1,0 +1,812 @@
+import Foundation
+import Testing
+
+@testable import VaultCommands
+@testable import VaultCore
+
+#if !os(Windows)
+	@testable import VaultNet
+#endif
+
+#if canImport(CoreImage)
+	import CoreImage
+	import CoreImage.CIFilterBuiltins
+#endif
+
+private let fastKdf = KdfParams.scrypt(salt: Data(repeating: 11, count: 16), n: 1024, r: 8, p: 1, length: 32)
+private let pw = Data("pq-test-pw".utf8)
+
+private func memStore() throws -> Store { try Store(path: ":memory:") }
+
+private final class MemKeyStore: PlatformKeyStore, @unchecked Sendable {
+	let name = "mem-pq"
+	let bindingMode = "test"
+	var items: [String: Data] = [:]
+	func available() async -> Bool { true }
+	func put(id: String, secret: Data) async throws { items[id] = secret }
+	func get(id: String) async throws -> Data? { items[id] }
+	func delete(id: String) async throws { items[id] = nil }
+}
+
+// Build a legacy v1-style initialized store (no devicePq in encPrivKeys, no devicePqPub,
+// no createdAtMs on add-device) to test upgrades and backward compatibility.
+private func makeLegacyV1Store(
+	password: Data = pw, keystore: PlatformKeyStore? = nil
+) async throws -> (store: Store, vaultId: String, userId: String, deviceId: String, deviceSignPriv: Data, deviceEncPub: Data) {
+	let store = try memStore()
+	let derived = try PasswordKDF.deriveKeys(password: password, params: fastKdf)
+	let us = VaultCrypto.generateEd25519(), ue = VaultCrypto.generateX25519()
+	let ds = VaultCrypto.generateEd25519(), de = VaultCrypto.generateX25519()
+	let userId = AuthLog.deviceId(ofSignPub: us.publicKey.base64)
+	let deviceId = AuthLog.deviceId(ofSignPub: ds.publicKey.base64)
+	let vaultId = VaultCrypto.randomBytes(16).hex
+
+	var chain: [LogEntry] = []
+	chain.append(
+		try AuthLog.makeEntry(
+			parents: [],
+			body: .genesis(vaultId: vaultId, userId: userId, userSignPub: us.publicKey.base64, userEncPub: ue.publicKey.base64),
+			signerId: userId, signerKind: .user, signerPriv: us.privateKey))
+	chain.append(
+		try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .addDevice(userId: userId, deviceId: deviceId, deviceSignPub: ds.publicKey.base64, deviceEncPub: de.publicKey.base64),
+			signerId: userId, signerKind: .user, signerPriv: us.privateKey))
+	chain.append(
+		try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .proveDevice(userId: userId, deviceId: deviceId),
+			signerId: deviceId, signerKind: .device, signerPriv: ds.privateKey))
+
+	let k1 = VaultCrypto.randomBytes(32)
+	var clock = Clock(deviceId: deviceId)
+	var grants = OrderedMap<String, SealedGrant>()
+	grants[de.publicKey.base64] = SealedGrant(try SealedBoxes.seal(k1, to: de.publicKey))
+	let rec = try Rotation.sign(
+		RotationRecord(
+			epoch: 1, baseEpoch: 0, hlc: try HLCCodec.encode(clock.tick()), deviceId: deviceId,
+			keyCommit: Rotation.keyCommit(k1), grants: grants, observed: chain.map(\.hash), signerId: deviceId),
+		deviceSignPriv: ds.privateKey)
+
+	let (wrap, wm) = try await VaultEngine.createWrapKey(derived.accountKey, keystore: keystore)
+	let encPriv = try wrap.withData {
+		try VaultEngine.sealPriv(
+			[
+				("userSign", us.privateKey), ("userEnc", ue.privateKey),
+				("deviceSign", ds.privateKey), ("deviceEnc", de.privateKey),
+			], under: $0)
+	}
+	try store.transaction {
+		try store.setMeta("vaultId", vaultId)
+		try store.setMeta("userId", userId)
+		try store.setMeta("deviceId", deviceId)
+		try store.setMeta("kdfParams", fastKdf.json.stringify())
+		try store.setMeta("userSignPub", us.publicKey.base64)
+		try store.setMeta("userEncPub", ue.publicKey.base64)
+		try store.setMeta("deviceSignPub", ds.publicKey.base64)
+		try store.setMeta("deviceEncPub", de.publicKey.base64)
+		try VaultEngine.persistWrapMeta(store, wm)
+		try store.setMeta("encPrivKeys", encPriv)
+		for e in chain { try store.appendAuthEntry(e) }
+		try store.putRotation(epoch: rec.epoch, deviceId: rec.deviceId, record: rec.serialized)
+	}
+	return (store, vaultId, userId, deviceId, ds.privateKey, de.publicKey)
+}
+
+@Suite struct PQAuthLogTests {
+	@Test func addDevicePqPubCreatedAtAndSetDevicePqReplayAndAuthority() throws {
+		let ownerSign = VaultCrypto.generateEd25519(), ownerEnc = VaultCrypto.generateX25519()
+		let dev1Sign = VaultCrypto.generateEd25519(), dev1Enc = VaultCrypto.generateX25519()
+		let dev2Sign = VaultCrypto.generateEd25519(), dev2Enc = VaultCrypto.generateX25519()
+		let bobSign = VaultCrypto.generateEd25519(), bobEnc = VaultCrypto.generateX25519()
+		let bobDevSign = VaultCrypto.generateEd25519(), bobDevEnc = VaultCrypto.generateX25519()
+		let pq1 = try VaultCrypto.generateXWing()
+		let pq2 = try VaultCrypto.generateXWing()
+		let pqRotated = try VaultCrypto.generateXWing()
+
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let ownerId = AuthLog.deviceId(ofSignPub: ownerSign.publicKey.base64)
+		let dev1Id = AuthLog.deviceId(ofSignPub: dev1Sign.publicKey.base64)
+		let dev2Id = AuthLog.deviceId(ofSignPub: dev2Sign.publicKey.base64)
+		let bobId = AuthLog.deviceId(ofSignPub: bobSign.publicKey.base64)
+		let bobDevId = AuthLog.deviceId(ofSignPub: bobDevSign.publicKey.base64)
+
+		var chain: [LogEntry] = []
+		func append(_ body: EntryBody, signerId: String, kind: SignerKind, priv: Data) throws -> LogEntry {
+			let e = try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain), body: body, signerId: signerId, signerKind: kind, signerPriv: priv)
+			chain.append(e)
+			return e
+		}
+
+		_ = try append(
+			.genesis(vaultId: vaultId, userId: ownerId, userSignPub: ownerSign.publicKey.base64, userEncPub: ownerEnc.publicKey.base64),
+			signerId: ownerId, kind: .user, priv: ownerSign.privateKey)
+		// dev1 enrolled with pqPub + createdAtMs
+		_ = try append(
+			.addDevice(
+				userId: ownerId, deviceId: dev1Id, deviceSignPub: dev1Sign.publicKey.base64,
+				deviceEncPub: dev1Enc.publicKey.base64, devicePqPub: pq1.publicKey.base64, createdAtMs: 1_700_000_000_000),
+			signerId: ownerId, kind: .user, priv: ownerSign.privateKey)
+		_ = try append(.proveDevice(userId: ownerId, deviceId: dev1Id), signerId: dev1Id, kind: .device, priv: dev1Sign.privateKey)
+
+		// dev2 added WITHOUT pqPub (Stage A), still pending
+		_ = try append(
+			.addDevice(
+				userId: ownerId, deviceId: dev2Id, deviceSignPub: dev2Sign.publicKey.base64,
+				deviceEncPub: dev2Enc.publicKey.base64, createdAtMs: 1_700_000_005_000),
+			signerId: dev1Id, kind: .device, priv: dev1Sign.privateKey)
+
+		// Pending dev2 CANNOT set-device-pq before prove-device
+		let pendingSet = try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+			signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey)
+		#expect(AuthLog.admissible([pendingSet], existing: chain, expectedVaultId: vaultId).isEmpty)
+		#expect(try AuthLog.replay(chain + [pendingSet], expectedVaultId: vaultId).members[ownerId]?.pendingDevices[dev2Id]?.pqPub == nil)
+
+		// Prove dev2, then verify rejection rules before genuine set-device-pq
+		_ = try append(.proveDevice(userId: ownerId, deviceId: dev2Id), signerId: dev2Id, kind: .device, priv: dev2Sign.privateKey)
+		_ = try append(
+			.addUser(userId: bobId, userSignPub: bobSign.publicKey.base64, userEncPub: bobEnc.publicKey.base64, role: .member),
+			signerId: dev1Id, kind: .device, priv: dev1Sign.privateKey)
+		_ = try append(
+			.addDevice(userId: bobId, deviceId: bobDevId, deviceSignPub: bobDevSign.publicKey.base64, deviceEncPub: bobDevEnc.publicKey.base64),
+			signerId: bobId, kind: .user, priv: bobSign.privateKey)
+		_ = try append(.proveDevice(userId: bobId, deviceId: bobDevId), signerId: bobDevId, kind: .device, priv: bobDevSign.privateKey)
+
+		let badCandidates: [LogEntry] = [
+			// User key cannot sign set-device-pq
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+				signerId: ownerId, signerKind: .user, signerPriv: ownerSign.privateKey),
+			// Sibling device of same user cannot sign set-device-pq for dev2
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+				signerId: dev1Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
+			// Owner device cannot sign set-device-pq for bob's device
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: bobId, deviceId: bobDevId, devicePqPub: pq2.publicKey.base64),
+				signerId: dev1Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
+			// Wrong userId even when signed by dev2 itself
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: bobId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey),
+			// Bad pqPub length (32 B, 1215 B, 1217 B, non-canonical base64)
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: Data(repeating: 1, count: 32).base64),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey),
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: Data(repeating: 1, count: 1215).base64),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey),
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: Data(repeating: 1, count: 1217).base64),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey),
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64 + "\n"),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey),
+			// Forged signature
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+				signerId: dev2Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
+			// add-device with bad pqPub length
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .addDevice(
+					userId: ownerId, deviceId: AuthLog.deviceId(ofSignPub: VaultCrypto.generateEd25519().publicKey.base64),
+					deviceSignPub: VaultCrypto.generateEd25519().publicKey.base64,
+					deviceEncPub: dev1Enc.publicKey.base64, devicePqPub: Data(repeating: 7, count: 64).base64),
+				signerId: dev1Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
+		]
+		for bad in badCandidates {
+			#expect(AuthLog.admissible([bad], existing: chain, expectedVaultId: vaultId).isEmpty)
+			let m = try AuthLog.replay(chain + [bad], expectedVaultId: vaultId)
+			#expect(!m.appliedHashes.contains(AuthLog.entryHash(bad)))
+		}
+
+		// Genuine set-device-pq by dev2 succeeds and is admissible
+		let goodSet = try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
+			signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey)
+		#expect(AuthLog.admissible([goodSet], existing: chain, expectedVaultId: vaultId) == [goodSet])
+		chain.append(goodSet)
+
+		// Subsequent set-device-pq rotates dev2's PQ key
+		let rotatedSet = try append(
+			.setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pqRotated.publicKey.base64),
+			signerId: dev2Id, kind: .device, priv: dev2Sign.privateKey)
+		let m = try AuthLog.replay(chain, expectedVaultId: vaultId)
+		#expect(m.members[ownerId]?.devices[dev1Id]?.pqPub == pq1.publicKey.base64)
+		#expect(m.members[ownerId]?.devices[dev1Id]?.createdAtMs == 1_700_000_000_000)
+		#expect(m.members[ownerId]?.devices[dev2Id]?.pqPub == pqRotated.publicKey.base64)
+		#expect(m.members[ownerId]?.devices[dev2Id]?.createdAtMs == 1_700_000_005_000)
+		#expect(m.appliedHashes.contains(rotatedSet.hash))
+
+		// Concurrent set-device-pq forks converge deterministically regardless of arrival order
+		let forkHead = AuthLog.heads(chain)
+		let forkA = try AuthLog.makeEntry(
+			parents: forkHead,
+			body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: try VaultCrypto.generateXWing().publicKey.base64),
+			signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey)
+		let forkB = try AuthLog.makeEntry(
+			parents: forkHead,
+			body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: try VaultCrypto.generateXWing().publicKey.base64),
+			signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey)
+		let mAB = try AuthLog.replay(chain + [forkA, forkB], expectedVaultId: vaultId)
+		let mBA = try AuthLog.replay(chain + [forkB, forkA], expectedVaultId: vaultId)
+		#expect(mAB.members[ownerId]?.devices[dev2Id]?.pqPub == mBA.members[ownerId]?.devices[dev2Id]?.pqPub)
+
+		// Removed device cannot publish set-device-pq even though its key remains in deviceKeys
+		_ = try append(.removeDevice(userId: ownerId, deviceId: dev2Id), signerId: dev1Id, kind: .device, priv: dev1Sign.privateKey)
+		let afterRemoval = try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq1.publicKey.base64),
+			signerId: dev2Id, signerKind: .device, signerPriv: dev2Sign.privateKey)
+		#expect(AuthLog.admissible([afterRemoval], existing: chain, expectedVaultId: vaultId).isEmpty)
+
+		// Malformed JSON shapes are rejected at parse
+		let malformed: [String] = [
+			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","devicePqPub":123},"signerId":"u","signerKind":"user","sig":"x"}"#,
+			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":-1},"signerId":"u","signerKind":"user","sig":"x"}"#,
+			#"{"parents":[],"body":{"type":"add-device","userId":"u","deviceId":"d","deviceSignPub":"s","deviceEncPub":"e","createdAtMs":"123"},"signerId":"u","signerKind":"user","sig":"x"}"#,
+			#"{"parents":[],"body":{"type":"set-device-pq","userId":"u","deviceId":"d"},"signerId":"d","signerKind":"device","sig":"x"}"#,
+		]
+		for raw in malformed {
+			#expect(LogEntry(json: try JSONValue.parse(raw)) == nil, "\(raw)")
+		}
+	}
+
+	@Test func v1ClientForwardCompatReplayHandlesV2EntriesAndOpaqueDescendants() throws {
+		// Build a log containing v2 add-device (with devicePqPub + createdAtMs),
+		// an unknown future type signed by an active device (mirroring how a v1 client sees
+		// set-device-pq), AND a descendant add-user referencing that entry as its parent.
+		let owner = VaultCrypto.generateEd25519(), ownerEnc = VaultCrypto.generateX25519()
+		let dev = VaultCrypto.generateEd25519(), devEnc = VaultCrypto.generateX25519()
+		let bob = VaultCrypto.generateEd25519(), bobEnc = VaultCrypto.generateX25519()
+		let pq = try VaultCrypto.generateXWing()
+		let vaultId = "fedcba9876543210fedcba9876543210"
+		let ownerId = AuthLog.deviceId(ofSignPub: owner.publicKey.base64)
+		let devId = AuthLog.deviceId(ofSignPub: dev.publicKey.base64)
+		let bobId = AuthLog.deviceId(ofSignPub: bob.publicKey.base64)
+
+		var chain: [LogEntry] = []
+		chain.append(
+			try AuthLog.makeEntry(
+				parents: [],
+				body: .genesis(vaultId: vaultId, userId: ownerId, userSignPub: owner.publicKey.base64, userEncPub: ownerEnc.publicKey.base64),
+				signerId: ownerId, signerKind: .user, signerPriv: owner.privateKey))
+		// v2 add-device with trailing fields preserved in canonicalBytes
+		let addDev = try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: .addDevice(
+				userId: ownerId, deviceId: devId, deviceSignPub: dev.publicKey.base64,
+				deviceEncPub: devEnc.publicKey.base64, devicePqPub: pq.publicKey.base64, createdAtMs: 1_700_000_000_123),
+			signerId: ownerId, signerKind: .user, signerPriv: owner.privateKey)
+		// Parse round-trip must preserve trailing fields and hash byte-for-byte
+		let parsedAdd = try #require(LogEntry(json: try JSONValue.parse(addDev.json.stringify())))
+		#expect(parsedAdd.hash == addDev.hash)
+		chain.append(parsedAdd)
+		chain.append(
+			try AuthLog.makeEntry(
+				parents: AuthLog.heads(chain),
+				body: .proveDevice(userId: ownerId, deviceId: devId),
+				signerId: devId, signerKind: .device, signerPriv: dev.privateKey))
+		// Simulate an unknown future entry type (exact forward-compat path v1 clients take for set-device-pq)
+		let futureEntry = try AuthLog.makeEntry(
+			parents: AuthLog.heads(chain),
+			body: EntryBody(raw: .obj(["type": "future-pq-entry", "userId": .string(ownerId), "deviceId": .string(devId), "devicePqPub": .string(pq.publicKey.base64)])),
+			signerId: devId, signerKind: .device, signerPriv: dev.privateKey)
+		// Descendant add-user whose parent is the unknown entry
+		let addBob = try AuthLog.makeEntry(
+			parents: [futureEntry.hash],
+			body: .addUser(userId: bobId, userSignPub: bob.publicKey.base64, userEncPub: bobEnc.publicKey.base64, role: .member),
+			signerId: devId, signerKind: .device, signerPriv: dev.privateKey)
+
+		// Admissible keeps both the signed unknown entry AND its add-user child
+		let admitted = AuthLog.admissible([futureEntry, addBob], existing: chain, expectedVaultId: vaultId)
+		#expect(admitted.map(\.hash) == [futureEntry.hash, addBob.hash])
+
+		// Replay skips the unknown entry without breaking linearization of its child add-user
+		let m = try AuthLog.replay(chain + [futureEntry, addBob], expectedVaultId: vaultId)
+		#expect(m.members[ownerId]?.devices[devId]?.pqPub == pq.publicKey.base64)
+		#expect(m.members[bobId]?.active == true)
+		#expect(!m.appliedHashes.contains(futureEntry.hash))
+		#expect(m.appliedHashes.contains(addBob.hash))
+	}
+}
+
+@Suite struct PQTokensQRAndSasTests {
+	@Test func sasV2MatchesSpecFormulaAndDetectsStripOrSwap() throws {
+		let enrollerSign = VaultCrypto.generateEd25519().publicKey
+		let devSign = VaultCrypto.generateEd25519().publicKey
+		let devEnc = VaultCrypto.generateX25519().publicKey
+		let devPq = try VaultCrypto.generateXWing().publicKey
+
+		// Compute reference SAS directly from §3.3 formula
+		var raw = Data("credvault/sas/v2".utf8)
+		for part in [enrollerSign, devSign, devEnc, devPq] {
+			var lenBE = UInt32(part.count).bigEndian
+			withUnsafeBytes(of: &lenBE) { raw.append(contentsOf: $0) }
+			raw.append(part)
+		}
+		let digest = VaultCrypto.sha256(raw)
+		let expectedNum = (UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8 | UInt32(digest[3])) % 1_000_000
+		let expected = String(repeating: "0", count: 6 - String(expectedNum).count) + String(expectedNum)
+
+		let actual = VaultEngine.sasV2(
+			enrollerSignPub: enrollerSign, newDeviceSignPub: devSign,
+			newDeviceEncPub: devEnc, newDevicePqPub: devPq)
+		#expect(actual == expected)
+		#expect(actual.count == 6)
+
+		// Stripping pqPub (nil -> 0-byte lp), swapping encPub, or swapping pqPub all change sasV2
+		// (Checked across multiple keys so even a 1e-6 single collision cannot flake.)
+		var stripDiff = false, encSwapDiff = false, pqSwapDiff = false
+		for _ in 0..<5 {
+			let e = VaultCrypto.generateEd25519().publicKey
+			let s = VaultCrypto.generateEd25519().publicKey
+			let x1 = VaultCrypto.generateX25519().publicKey, x2 = VaultCrypto.generateX25519().publicKey
+			let p1 = try VaultCrypto.generateXWing().publicKey, p2 = try VaultCrypto.generateXWing().publicKey
+			let base = VaultEngine.sasV2(enrollerSignPub: e, newDeviceSignPub: s, newDeviceEncPub: x1, newDevicePqPub: p1)
+			if VaultEngine.sasV2(enrollerSignPub: e, newDeviceSignPub: s, newDeviceEncPub: x1, newDevicePqPub: nil) != base { stripDiff = true }
+			if VaultEngine.sasV2(enrollerSignPub: e, newDeviceSignPub: s, newDeviceEncPub: x2, newDevicePqPub: p1) != base { encSwapDiff = true }
+			if VaultEngine.sasV2(enrollerSignPub: e, newDeviceSignPub: s, newDeviceEncPub: x1, newDevicePqPub: p2) != base { pqSwapDiff = true }
+		}
+		#expect(stripDiff && encSwapDiff && pqSwapDiff)
+	}
+
+	@Test func tokenAAndInviteSelfSignatureAndDeviceConfirmThreeKeyMatch() async throws {
+		let s1 = try memStore(), s2 = try memStore()
+		_ = try await VaultEngine.initialize(store: s1, password: pw, kdf: fastKdf)
+		let owner = try await VaultEngine.unlock(store: s1, password: pw)
+
+		let a = try VaultEngine.authNewDevice(store: s2, password: pw, kdf: fastKdf)
+		#expect(a.pqPub != nil && a.sig != nil)
+		#expect(a.verifySelfSignature())
+
+		// Partial or tampered TokenA is rejected before enrollment
+		var missingSig = a; missingSig.sig = nil
+		await #expect(throws: VaultError.self) { try await owner.deviceAdd(missingSig) }
+		var strippedPqKeepSig = a; strippedPqKeepSig.pqPub = nil
+		await #expect(throws: VaultError.self) { try await owner.deviceAdd(strippedPqKeepSig) }
+		var swappedEnc = a; swappedEnc.encPub = VaultCrypto.generateX25519().publicKey.base64
+		await #expect(throws: VaultError.self) { try await owner.deviceAdd(swappedEnc) }
+		var swappedPq = a; swappedPq.pqPub = try VaultCrypto.generateXWing().publicKey.base64
+		await #expect(throws: VaultError.self) { try await owner.deviceAdd(swappedPq) }
+
+		// MITM strips BOTH pqPub and sig from a v2 TokenA -> Stage A enroller treats it as
+		// legacy v1 token, writing add-device with pqPub=nil. New v2 device MUST hard-reject
+		// in deviceConfirm because local store has devicePqPub != enrolled.pqPub.
+		let mitmStripped = TokenA(deviceId: a.deviceId, signPub: a.signPub, encPub: a.encPub)
+		let strippedTokenB = try await owner.deviceAdd(mitmStripped)
+		await #expect(throws: VaultError.self) {
+			try await VaultEngine.deviceConfirm(store: s2, password: pw, token: strippedTokenB)
+		}
+
+		// MITM swaps encPub on a legacy-stripped TokenA -> deviceConfirm ALSO hard-rejects
+		let s3 = try memStore()
+		let a3 = try VaultEngine.authNewDevice(store: s3, password: pw, kdf: fastKdf)
+		let mitmEncSwap = TokenA(deviceId: a3.deviceId, signPub: a3.signPub, encPub: VaultCrypto.generateX25519().publicKey.base64)
+		let encSwapB = try await owner.deviceAdd(mitmEncSwap)
+		await #expect(throws: VaultError.self) {
+			try await VaultEngine.deviceConfirm(store: s3, password: pw, token: encSwapB)
+		}
+
+		// InviteToken self-signature tampering is rejected by shareVault
+		let sj = try memStore()
+		let inv = try VaultEngine.inviteInit(store: sj, password: pw, kdf: fastKdf)
+		#expect(inv.devicePqPub != nil && inv.sig != nil)
+		#expect(inv.verifySelfSignature())
+		var invNoSig = inv; invNoSig.sig = nil
+		await #expect(throws: VaultError.self) { try await owner.shareVault(invNoSig) }
+		var invNoPq = inv; invNoPq.devicePqPub = nil
+		await #expect(throws: VaultError.self) { try await owner.shareVault(invNoPq) }
+		var invSwapPq = inv; invSwapPq.devicePqPub = try VaultCrypto.generateXWing().publicKey.base64
+		await #expect(throws: VaultError.self) { try await owner.shareVault(invSwapPq) }
+
+		// Genuine v2 invite -> share -> join succeeds and publishes devicePqPub + createdAtMs
+		let join = try await owner.shareVault(inv)
+		let (_, joinSas) = try await VaultEngine.joinConfirm(store: sj, password: pw, token: join)
+		#expect(joinSas == (await owner.enrollmentSas(for: inv)))
+		let mJoin = try AuthLog.replay(try sj.authLog(), expectedVaultId: await owner.vaultId)
+		#expect(mJoin.members[inv.userId]?.devices[inv.deviceId]?.pqPub == inv.devicePqPub)
+		#expect(mJoin.members[inv.userId]?.devices[inv.deviceId]?.createdAtMs != nil)
+	}
+
+	@Test func binaryTokenAQRRoundTripsAndRejectsTamper() throws {
+		let sign = VaultCrypto.generateEd25519()
+		let enc = VaultCrypto.generateX25519()
+		let pq = try VaultCrypto.generateXWing()
+		let token = try TokenA.signed(signPub: sign.publicKey, encPub: enc.publicKey, pqPub: pq.publicKey, signPriv: sign.privateKey)
+
+		let bin = try token.encodeQRBinary()
+		#expect(bin.count == 1345)
+		#expect(bin[0] == 0x02)
+
+		// Direct binary decode round-trip
+		let decoded = try TokenA.decodeQRBinary(bin)
+		#expect(decoded == token)
+		#expect(decoded.deviceId == AuthLog.deviceId(ofSignPub: sign.publicKey.base64))
+
+		// TokenA.decode accepts both base64-JSON and base64-binary-QR
+		#expect(try TokenA.decode(token.encoded) == token)
+		#expect(try TokenA.decode(bin.base64) == token)
+		#expect(TokenQR.encodeTokenA(token.encoded) == bin)
+		#expect(TokenQR.decodeTokenA(bin) == token.encoded)
+
+		// Legacy v1 TokenA cannot encode to binary QR
+		let legacy = TokenA(deviceId: token.deviceId, signPub: token.signPub, encPub: token.encPub)
+		#expect(throws: VaultError.self) { try legacy.encodeQRBinary() }
+		#expect(TokenQR.encodeTokenA(legacy.encoded) == nil)
+
+		// Wrong version, bad length, or 1-bit flip in any section is rejected
+		var badVer = bin; badVer[0] = 0x01
+		#expect(throws: VaultError.self) { try TokenA.decodeQRBinary(badVer) }
+		#expect(throws: VaultError.self) { try TokenA.decodeQRBinary(bin.dropLast()) }
+		#expect(throws: VaultError.self) { try TokenA.decodeQRBinary(bin + Data([0])) }
+		for offset in [1, 33, 65, 1281] {
+			var flipped = bin
+			flipped[offset] ^= 0x01
+			#expect(throws: VaultError.self) { try TokenA.decodeQRBinary(flipped) }
+		}
+
+		// QRByteMode.extractPayload handles v1..9 (8-bit count), v10..40 (16-bit count), and ECI prefix
+		let payload = Data([0x02, 0xAB, 0xCD, 0xEF])
+		// Version 2: 0100 (4b) || 00000100 (8b = 4) || payload(32b) || 0000 (pad)
+		let v2Bits = Data([0x40, 0x40, 0x2A, 0xBC, 0xDE, 0xF0])
+		#expect(QRByteMode.extractPayload(errorCorrectedPayload: v2Bits, symbolVersion: 2) == payload)
+		// Version 30: 0100 (4b) || 0000000000000100 (16b = 4) || payload(32b) || 0000 (pad)
+		let v30Bits = Data([0x40, 0x00, 0x40, 0x2A, 0xBC, 0xDE, 0xF0])
+		#expect(QRByteMode.extractPayload(errorCorrectedPayload: v30Bits, symbolVersion: 30) == payload)
+		// ECI (0111 + 00011010 = 26 UTF-8) + byte mode (0100) + 8-bit len 4 + payload
+		let eciBits = Data([0x71, 0xA4, 0x04, 0x02, 0xAB, 0xCD, 0xEF])
+		#expect(QRByteMode.extractPayload(errorCorrectedPayload: eciBits, symbolVersion: 2) == payload)
+
+		#if canImport(CoreImage)
+			// Verify real CoreImage QR level-M generation + detection round-trip on macOS:
+			// base64-JSON v2 TokenA overflows QR-M (>2,331 B), whereas binary framing (1,345 B) succeeds.
+			let jsonFilter = CIFilter.qrCodeGenerator()
+			jsonFilter.message = Data(token.encoded.utf8)
+			jsonFilter.correctionLevel = "M"
+			#expect(jsonFilter.outputImage == nil)
+
+			let binFilter = CIFilter.qrCodeGenerator()
+			binFilter.message = bin
+			binFilter.correctionLevel = "M"
+			let qrCI = try #require(binFilter.outputImage)
+			// Render scaled with a white quiet zone for CIDetector
+			let scaled = qrCI.transformed(by: CGAffineTransform(scaleX: 4, y: 4))
+			let padded = scaled.composited(
+				over: CIImage(color: .white).cropped(to: scaled.extent.insetBy(dx: -32, dy: -32)))
+			let ctx = CIContext()
+			let detector = try #require(
+				CIDetector(ofType: CIDetectorTypeQRCode, context: ctx, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
+			let features = detector.features(in: padded).compactMap { $0 as? CIQRCodeFeature }
+			let desc = try #require(features.first?.symbolDescriptor)
+			let extracted = try #require(
+				QRByteMode.extractPayload(errorCorrectedPayload: desc.errorCorrectedPayload, symbolVersion: desc.symbolVersion))
+			#expect(extracted == bin)
+			#expect(try TokenA.decodeQRBinary(extracted) == token)
+		#endif
+	}
+}
+
+@Suite struct PQKeystoreAndRecoveryTests {
+	@Test func pqUpgradeAndSetKeystoreRewrapPreserveKeystoreAndDevicePq() async throws {
+		let ks = MemKeyStore()
+		let legacy = try await makeLegacyV1Store(keystore: ks)
+		let originalDukId = try #require(ks.items.keys.first)
+		let originalDuk = try #require(ks.items[originalDukId])
+
+		// Before upgrade: no local or published PQ key
+		let before = try VaultEngine.pqStatus(store: legacy.store)
+		#expect(!before.localHasPqKey && !before.localPublishedPqKey && !before.allActivePqReady)
+
+		// pqUpgrade generates devicePq, re-wraps encPrivKeys under the SAME DUK, publishes set-device-pq
+		let up = try await VaultEngine.pqUpgrade(store: legacy.store, password: pw, keystore: ks)
+		#expect(!up.alreadyUpgraded && up.entryHash != nil)
+		#expect(ks.items.keys.count == 1 && ks.items[originalDukId] == originalDuk)
+		#expect(try legacy.store.meta("keystoreId") == originalDukId)
+		#expect(try legacy.store.meta("devicePqPub") == up.devicePqPub)
+
+		// Unlock still requires keystore and loads devicePq matching meta
+		await #expect(throws: VaultError.self) { try await VaultEngine.unlock(store: legacy.store, password: pw) }
+		let unlocked = try await VaultEngine.unlock(store: legacy.store, password: pw, keystore: ks)
+		#expect(await unlocked.publicKeys.devicePq?.base64 == up.devicePqPub)
+		let after = try VaultEngine.pqStatus(store: legacy.store)
+		#expect(after.localHasPqKey && after.localPublishedPqKey && after.allActivePqReady)
+
+		// Idempotent second call does not append another entry or change key
+		let countBefore = try legacy.store.authCount()
+		let up2 = try await VaultEngine.pqUpgrade(store: legacy.store, password: pw, keystore: ks)
+		#expect(up2.alreadyUpgraded && up2.entryHash == nil && up2.devicePqPub == up.devicePqPub)
+		#expect(try legacy.store.authCount() == countBefore)
+
+		// Disabling and re-enabling keystore re-wraps encPrivKeys while preserving devicePq
+		#expect(try await VaultEngine.setKeystore(store: legacy.store, password: pw, enable: false, keystore: ks) == "none")
+		let noKs = try await VaultEngine.unlock(store: legacy.store, password: pw)
+		#expect(await noKs.publicKeys.devicePq?.base64 == up.devicePqPub)
+
+		#expect(try await VaultEngine.setKeystore(store: legacy.store, password: pw, enable: true, keystore: ks) == "mem-pq")
+		let reKs = try await VaultEngine.unlock(store: legacy.store, password: pw, keystore: ks)
+		#expect(await reKs.publicKeys.devicePq?.base64 == up.devicePqPub)
+
+		// Tampering meta["devicePqPub"] is caught as corruption on unlock
+		try legacy.store.setMeta("devicePqPub", try VaultCrypto.generateXWing().publicKey.base64)
+		await #expect(throws: VaultError.corrupt("devicePqPub")) {
+			try await VaultEngine.unlock(store: legacy.store, password: pw, keystore: ks)
+		}
+	}
+
+	@Test func v2EpochAndSelfGrantRecoveryRoundTripAndContextRejection() async throws {
+		let store = try memStore()
+		let initRes = try await VaultEngine.initialize(store: store, password: pw, kdf: fastKdf)
+		let engine = try await VaultEngine.unlock(store: store, password: pw)
+		let pqPub = try #require(await engine.publicKeys.devicePq)
+		let devSignPriv = await engine.priv.deviceSign.data
+
+		// PR 3 still writes ONLY v1 grants in initialize() and rotate()
+		let firstRotRaw = try #require(try store.rotations().first)
+		let initRec = try #require(RotationRecord.parse(firstRotRaw))
+		#expect(initRec.grants.values.allSatisfy { $0.sealedBox != nil })
+		#expect(try await engine.rotate() == 2)
+		let rot2 = try #require(try store.rotations().compactMap { RotationRecord.parse($0) }.first { $0.epoch == 2 })
+		#expect(rot2.grants.values.allSatisfy { $0.sealedBox != nil })
+
+		// Craft an epoch-3 RotationRecord with a v2 X-Wing grant keyed by deviceId
+		let k3 = VaultCrypto.randomBytes(32)
+		let ctx3 = SealContext(purpose: .epoch, vaultId: initRes.vaultId, recipientId: initRes.deviceId, epoch: 3)
+		let env3 = try SealedBoxes.sealV2(k3, to: pqPub, context: ctx3)
+		var grants3 = OrderedMap<String, SealedGrant>()
+		grants3[initRes.deviceId] = try SealedGrant(v2Envelope: env3)
+		var clock = Clock(deviceId: initRes.deviceId)
+		let rec3 = try Rotation.sign(
+			RotationRecord(
+				epoch: 3, baseEpoch: 2, hlc: try HLCCodec.encode(clock.tick()), deviceId: initRes.deviceId,
+				keyCommit: Rotation.keyCommit(k3), grants: grants3, observed: try store.authHashes(), signerId: initRes.deviceId),
+			deviceSignPriv: devSignPriv)
+		try store.putRotation(epoch: rec3.epoch, deviceId: rec3.deviceId, record: rec3.serialized)
+
+		// Unlock and rebuildSession recover k3 from the v2 grant and can write/read items at epoch 3
+		try await engine.rebuildSession()
+		#expect(await engine.currentEpoch == 3)
+		#expect(await engine.currentKeyCommit == Rotation.keyCommit(k3))
+		try await engine.addItem(title: "pq-epoch-3", fields: [("secret", "quantum-safe")])
+		let reopened = try await VaultEngine.unlock(store: store, password: pw)
+		#expect(await reopened.currentEpoch == 3)
+		#expect(await reopened.item(title: "pq-epoch-3")?.fields["secret"] == "quantum-safe")
+
+		// Wrong SealContext (purpose / vaultId / recipientId / epoch) MUST NOT recover the key
+		let badContexts = [
+			SealContext(purpose: .grant, vaultId: initRes.vaultId, recipientId: initRes.deviceId, epoch: 4),
+			SealContext(purpose: .epoch, vaultId: "00000000000000000000000000000000", recipientId: initRes.deviceId, epoch: 4),
+			SealContext(purpose: .epoch, vaultId: initRes.vaultId, recipientId: "0000000000000000", epoch: 4),
+			SealContext(purpose: .epoch, vaultId: initRes.vaultId, recipientId: initRes.deviceId, epoch: 3),
+		]
+		for badCtx in badContexts {
+			let kBad = VaultCrypto.randomBytes(32)
+			let badEnv = try SealedBoxes.sealV2(kBad, to: pqPub, context: badCtx)
+			var gBad = OrderedMap<String, SealedGrant>()
+			gBad[initRes.deviceId] = try SealedGrant(v2Envelope: badEnv)
+			let badRec = try Rotation.sign(
+				RotationRecord(
+					epoch: 4, baseEpoch: 3, hlc: try HLCCodec.encode(clock.tick()), deviceId: initRes.deviceId,
+					keyCommit: Rotation.keyCommit(kBad), grants: gBad, observed: try store.authHashes(), signerId: initRes.deviceId),
+				deviceSignPriv: devSignPriv)
+			let recovered = VaultEngine.recoverEpochKeys(
+				[badRec], vaultId: initRes.vaultId, deviceId: initRes.deviceId,
+				pub: await engine.publicKeys.deviceEnc, priv: await engine.priv.deviceEnc, pqPriv: await engine.priv.devicePq)
+			#expect(recovered[badRec.keyCommit] == nil)
+		}
+
+		// recoverSelfGrants opens v2 grants with SealContext(purpose: .grant, vaultId, deviceId, epoch: 0)
+		// and rejects wrong purpose / epoch
+		let kSelfGood = VaultCrypto.randomBytes(32)
+		let kSelfBad = VaultCrypto.randomBytes(32)
+		let goodSelfGrant = try SealedGrant(
+			v2Envelope: try SealedBoxes.sealV2(
+				kSelfGood, to: pqPub,
+				context: SealContext(purpose: .grant, vaultId: initRes.vaultId, recipientId: initRes.deviceId, epoch: 0)))
+		let badSelfGrant = try SealedGrant(
+			v2Envelope: try SealedBoxes.sealV2(
+				kSelfBad, to: pqPub,
+				context: SealContext(purpose: .epoch, vaultId: initRes.vaultId, recipientId: initRes.deviceId, epoch: 0)))
+		try store.setMeta(
+			"selfEpochGrants",
+			JSONValue.obj([
+				Rotation.keyCommit(kSelfGood): goodSelfGrant.json,
+				Rotation.keyCommit(kSelfBad): badSelfGrant.json,
+			]).stringify())
+		var selfKeys: [String: SecureBytes] = [:]
+		try VaultEngine.recoverSelfGrants(
+			store, vaultId: initRes.vaultId, deviceId: initRes.deviceId,
+			pub: await engine.publicKeys.deviceEnc, priv: await engine.priv.deviceEnc, pqPriv: await engine.priv.devicePq,
+			into: &selfKeys)
+		#expect(selfKeys[Rotation.keyCommit(kSelfGood)]?.data == kSelfGood)
+		#expect(selfKeys[Rotation.keyCommit(kSelfBad)] == nil)
+	}
+}
+
+@Suite struct PQRelayAndCLITests {
+	private func tempHome() -> String { NSTemporaryDirectory() + "vault-pq-cli-\(UUID().uuidString)" }
+
+	@Test func pqStatusFlagsStalePendingAndRelayCapabilities() async throws {
+		let h = tempHome()
+		defer { try? FileManager.default.removeItem(atPath: h) }
+		let db = h + "/vaults/test.db"
+		try FileManager.default.createDirectory(atPath: h + "/vaults", withIntermediateDirectories: true)
+
+		let now = HLCCodec.nowMillis()
+		let store = try Store(path: db)
+		_ = try await VaultEngine.initialize(store: store, password: pw, kdf: fastKdf, now: { now })
+		let engine = try await VaultEngine.unlock(store: store, password: pw, now: { now })
+
+		// Add three pending devices: (1) legacy v1 without createdAtMs (stale),
+		// (2) non-PQ older than 7 days (stale), (3) fresh non-PQ <7 days (not stale),
+		// (4) PQ pending older than 7 days (not stale because it already has pqPub).
+		let uid = await engine.userId
+		let did = await engine.deviceId
+		let priv = await engine.priv.deviceSign
+		func addPending(pqPub: String?, createdAtMs: Int64?) throws -> String {
+			let s = VaultCrypto.generateEd25519(), e = VaultCrypto.generateX25519()
+			let id = AuthLog.deviceId(ofSignPub: s.publicKey.base64)
+			let entry = try VaultEngine.signedEntry(
+				try store.authLog(),
+				.addDevice(userId: uid, deviceId: id, deviceSignPub: s.publicKey.base64, deviceEncPub: e.publicKey.base64, devicePqPub: pqPub, createdAtMs: createdAtMs),
+				signerId: did, kind: .device, priv: priv)
+			try store.appendAuthEntry(entry)
+			return id
+		}
+		let legacyId = try addPending(pqPub: nil, createdAtMs: nil)
+		let oldNonPqId = try addPending(pqPub: nil, createdAtMs: now - PqStatus.pendingStaleTTLMs - 1000)
+		let freshNonPqId = try addPending(pqPub: nil, createdAtMs: now - 3600_000)
+		let oldPqId = try addPending(pqPub: try VaultCrypto.generateXWing().publicKey.base64, createdAtMs: now - PqStatus.pendingStaleTTLMs * 2)
+
+		let st = try VaultEngine.pqStatus(store: store, nowMs: now)
+		#expect(st.localHasPqKey && st.localPublishedPqKey && st.allActivePqReady)
+		#expect(st.stalePendingCount == 2)
+		#expect(st.pendingDevices.first { $0.deviceId == legacyId }?.stale == true)
+		#expect(st.pendingDevices.first { $0.deviceId == oldNonPqId }?.stale == true)
+		#expect(st.pendingDevices.first { $0.deviceId == freshNonPqId }?.stale == false)
+		#expect(st.pendingDevices.first { $0.deviceId == oldPqId }?.stale == false)
+		store.close()
+
+		#if !os(Windows)
+			// Start a live Swift relay and verify /health, /sync caching, pq-status, and pq-upgrade
+			let (server, _) = try await RelayServer.start(
+				dbPath: ":memory:", host: "127.0.0.1", port: 0, access: AccessConfig(serviceTokens: ["tok"]))
+			defer { Task { await server.stop() } }
+			let url = "http://127.0.0.1:\(server.port)"
+
+			let health = try await RelayClient.health(url: url)
+			#expect(health.protocolVersion == 2)
+			#expect(health.capabilities == ["pq-v2"])
+
+			// Sync through CLI, verify cached capabilities appear in pq-status
+			let env = ["VAULT_HOME": h, "VAULT_RELAY_TOKEN": "tok"]
+			let syncOut = await VaultCommands.execute(
+				["--json", "--passphrase-stdin", "--vault", "test", "sync", "--relay", url],
+				secrets: ["pq-test-pw"], environment: env)
+			#expect(syncOut.exitCode == 0)
+
+			let statusOut = await VaultCommands.execute(
+				["--json", "--vault", "test", "pq-status"], environment: env)
+			#expect(statusOut.exitCode == 0)
+			let sj = try JSONValue.parse(statusOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+			#expect(sj["ok"] == .bool(true))
+			#expect(sj["relayProtocolVersion"]?.int == 2)
+			#expect(sj["relayCapabilities"]?.array?.compactMap(\.string) == ["pq-v2"])
+			#expect(sj["stalePendingCount"]?.int == 2)
+
+			// Legacy v1 vault upgraded via CLI `vault pq-upgrade` (including on a run-only box!)
+			let legacyDb = h + "/vaults/legacy.db"
+			let leg = try await makeLegacyV1Store()
+			// Copy legacy store to disk via SQLite init? Simpler: create legacy store directly on disk.
+			leg.store.close()
+			let diskLegacy = try Store(path: legacyDb)
+			let derived = try PasswordKDF.deriveKeys(password: pw, params: fastKdf)
+			let us = VaultCrypto.generateEd25519(), ue = VaultCrypto.generateX25519()
+			let ds = VaultCrypto.generateEd25519(), de = VaultCrypto.generateX25519()
+			let uId = AuthLog.deviceId(ofSignPub: us.publicKey.base64)
+			let dId = AuthLog.deviceId(ofSignPub: ds.publicKey.base64)
+			let vId = VaultCrypto.randomBytes(16).hex
+			var c: [LogEntry] = []
+			c.append(try AuthLog.makeEntry(parents: [], body: .genesis(vaultId: vId, userId: uId, userSignPub: us.publicKey.base64, userEncPub: ue.publicKey.base64), signerId: uId, signerKind: .user, signerPriv: us.privateKey))
+			c.append(try AuthLog.makeEntry(parents: AuthLog.heads(c), body: .addDevice(userId: uId, deviceId: dId, deviceSignPub: ds.publicKey.base64, deviceEncPub: de.publicKey.base64), signerId: uId, signerKind: .user, signerPriv: us.privateKey))
+			c.append(try AuthLog.makeEntry(parents: AuthLog.heads(c), body: .proveDevice(userId: uId, deviceId: dId), signerId: dId, signerKind: .device, signerPriv: ds.privateKey))
+			let k1 = VaultCrypto.randomBytes(32)
+			var cl = Clock(deviceId: dId)
+			var g1 = OrderedMap<String, SealedGrant>()
+			g1[de.publicKey.base64] = SealedGrant(try SealedBoxes.seal(k1, to: de.publicKey))
+			let r1 = try Rotation.sign(RotationRecord(epoch: 1, baseEpoch: 0, hlc: try HLCCodec.encode(cl.tick()), deviceId: dId, keyCommit: Rotation.keyCommit(k1), grants: g1, observed: c.map(\.hash), signerId: dId), deviceSignPriv: ds.privateKey)
+			let encP = try derived.accountKey.withData { try VaultEngine.sealPriv([("userSign", us.privateKey), ("userEnc", ue.privateKey), ("deviceSign", ds.privateKey), ("deviceEnc", de.privateKey)], under: $0) }
+			try diskLegacy.transaction {
+				try diskLegacy.setMeta("vaultId", vId)
+				try diskLegacy.setMeta("userId", uId)
+				try diskLegacy.setMeta("deviceId", dId)
+				try diskLegacy.setMeta("kdfParams", fastKdf.json.stringify())
+				try diskLegacy.setMeta("userSignPub", us.publicKey.base64)
+				try diskLegacy.setMeta("userEncPub", ue.publicKey.base64)
+				try diskLegacy.setMeta("deviceSignPub", ds.publicKey.base64)
+				try diskLegacy.setMeta("deviceEncPub", de.publicKey.base64)
+				try diskLegacy.setMeta("encPrivKeys", encP)
+				for e in c { try diskLegacy.appendAuthEntry(e) }
+				try diskLegacy.putRotation(epoch: r1.epoch, deviceId: r1.deviceId, record: r1.serialized)
+			}
+			diskLegacy.close()
+
+			// Enable run-only mode: pq-status and pq-upgrade MUST still work on run-only boxes
+			#expect(await VaultCommands.execute(["--json", "run-only", "enable"], environment: env).exitCode == 0)
+
+			let upOut = await VaultCommands.execute(
+				["--json", "--passphrase-stdin", "--vault", "legacy", "pq-upgrade", "--relay", url],
+				secrets: ["pq-test-pw"], environment: env)
+			#expect(upOut.exitCode == 0, "\(upOut.stdout) \(upOut.stderr)")
+			let uj = try JSONValue.parse(upOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+			#expect(uj["ok"] == .bool(true))
+			#expect(uj["alreadyUpgraded"] == .bool(false))
+			#expect(uj["synced"] == .bool(true))
+			#expect(uj["entryHash"]?.string != nil)
+
+			let stAfter = await VaultCommands.execute(["--json", "--vault", "legacy", "pq-status"], environment: env)
+			#expect(stAfter.exitCode == 0)
+			let saj = try JSONValue.parse(stAfter.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+			#expect(saj["localHasPqKey"] == .bool(true))
+			#expect(saj["localPublishedPqKey"] == .bool(true))
+			#expect(saj["allActivePqReady"] == .bool(true))
+			#expect(saj["relayProtocolVersion"]?.int == 2)
+
+			// Syncing against a legacy v1 relay (omitting relayProtocolVersion/relayCapabilities)
+			// caches protocolVersion = 1 and capabilities = [].
+			let v1Relay = try await HTTPServer.start(host: "127.0.0.1", port: 0) { req in
+				if req.path == "/sync" {
+					return .json(
+						200,
+						JSONValue.obj([
+							"ops": .array([]), "vector": .obj([:]), "authLog": .array([]),
+							"rotations": .array([]), "grants": .array([]),
+							"lacksAuth": .array([]), "lacksRotations": .array([]),
+						]).serialized())
+				}
+				return .json(200, JSONValue.obj(["accepted": .int(0)]).serialized())
+			}
+			defer { Task { await v1Relay.stop() } }
+			let v1Sync = await VaultCommands.execute(
+				["--json", "--passphrase-stdin", "--vault", "test", "sync", "--relay", "http://127.0.0.1:\(v1Relay.port)"],
+				secrets: ["pq-test-pw"], environment: env)
+			#expect(v1Sync.exitCode == 0)
+			let v1St = await VaultCommands.execute(["--json", "--vault", "test", "pq-status"], environment: env)
+			let v1j = try JSONValue.parse(v1St.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+			#expect(v1j["relayProtocolVersion"]?.int == 1)
+			#expect(v1j["relayCapabilities"]?.array?.isEmpty == true)
+		#endif
+	}
+
+	@Test func legacyV1TokenTriggersWarningAndStageAFallback() async throws {
+		let h = tempHome()
+		defer { try? FileManager.default.removeItem(atPath: h) }
+		let env = ["VAULT_HOME": h]
+		#expect(await VaultCommands.execute(["--json", "--passphrase-stdin", "--vault", "owner", "init"], secrets: ["pw"], environment: env).exitCode == 0)
+
+		// Construct a legacy v1 TokenA (no pqPub, no sig)
+		let devSign = VaultCrypto.generateEd25519(), devEnc = VaultCrypto.generateX25519()
+		let legacyA = TokenA(
+			deviceId: AuthLog.deviceId(ofSignPub: devSign.publicKey.base64),
+			signPub: devSign.publicKey.base64, encPub: devEnc.publicKey.base64)
+		let addOut = await VaultCommands.execute(
+			["--json", "--passphrase-stdin", "--vault", "owner", "device-add", "--token", legacyA.encoded],
+			secrets: ["pw"], environment: env)
+		#expect(addOut.exitCode == 0)
+		#expect(addOut.stderr.contains("LEGACY v1 TOKEN"))
+	}
+}
