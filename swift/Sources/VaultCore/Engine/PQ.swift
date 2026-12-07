@@ -135,67 +135,78 @@ extension VaultEngine {
 			throw VaultError.corrupt("kdfParams")
 		}
 		let derived = try PasswordKDF.deriveKeys(password: password, params: try KdfParams(json: kj))
-		let wrap = try await openWrapKey(store, derived.accountKey, keystore: keystore)
-		let priv: PrivKeys
-		do {
-			priv = try wrap.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) }
-		} catch let err as VaultError {
-			throw err
-		} catch {
-			throw VaultError.incorrectPassphrase
-		}
 
-		let vaultId = try requireMeta(store, "vaultId")
-		let userId = try requireMeta(store, "userId")
-		let deviceId = try requireMeta(store, "deviceId")
-		let chain = try store.authLog()
-		let membership = try AuthLog.replay(chain, expectedVaultId: vaultId)
-		guard let me = AuthLog.activeDeviceMember(membership, deviceId), me.userId == userId else {
-			throw VaultError.notAuthorized("this device is not active in the auth log")
-		}
+		return try await store.withKeyWrapLock {
+			guard try isInitialized(store) else { throw VaultError.notInitialized }
+			let wrap = try await openWrapKey(store, derived.accountKey, keystore: keystore)
 
-		// Already has a local X-Wing private key: verify integrity and publish `set-device-pq` if missing from auth log.
-		if let existingPq = priv.devicePq {
-			let derivedPub = try existingPq.withData { try VaultCrypto.xWingPublicKey(fromIntegrityChecked: $0) }.base64
-			if let metaPq = try store.meta("devicePqPub"), metaPq != derivedPub {
-				throw VaultError.corrupt("devicePqPub")
-			}
-			if me.devices[deviceId]?.pqPub == derivedPub, try store.meta("devicePqPub") == derivedPub {
-				return PqUpgradeResult(
-					deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: true, entryHash: nil)
-			}
-			let entry = try signedEntry(
-				chain, .setDevicePq(userId: userId, deviceId: deviceId, devicePqPub: derivedPub),
-				signerId: deviceId, kind: .device, priv: priv.deviceSign)
-			try store.transaction(immediate: true) {
-				try store.setMeta("devicePqPub", derivedPub)
+			// Keep all decision reads (encPrivKeys, devicePqPub, authLog heads) and writes
+			// inside one immediate transaction under the cross-process key-wrap lock so
+			// concurrent pq-upgrade or keystore re-wrap runs cannot race on stale snapshots.
+			return try store.transaction(immediate: true) {
+				let priv: PrivKeys
+				do {
+					priv = try wrap.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) }
+				} catch let err as VaultError {
+					throw err
+				} catch {
+					throw VaultError.incorrectPassphrase
+				}
+
+				let vaultId = try requireMeta(store, "vaultId")
+				let userId = try requireMeta(store, "userId")
+				let deviceId = try requireMeta(store, "deviceId")
+				let chain = try store.authLog()
+				let membership = try AuthLog.replay(chain, expectedVaultId: vaultId)
+				guard let me = AuthLog.activeDeviceMember(membership, deviceId), me.userId == userId else {
+					throw VaultError.notAuthorized("this device is not active in the auth log")
+				}
+
+				// Already has a local X-Wing private key: verify integrity and publish `set-device-pq` if missing from auth log.
+				if let existingPq = priv.devicePq {
+					let derivedPub = try existingPq.withData { try VaultCrypto.xWingPublicKey(fromIntegrityChecked: $0) }.base64
+					let metaPq = try store.meta("devicePqPub")
+					if let metaPq, metaPq != derivedPub {
+						throw VaultError.corrupt("devicePqPub")
+					}
+					if me.devices[deviceId]?.pqPub == derivedPub, metaPq == derivedPub {
+						return PqUpgradeResult(
+							deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: true, entryHash: nil)
+					}
+					let entry = try signedEntry(
+						chain, .setDevicePq(userId: userId, deviceId: deviceId, devicePqPub: derivedPub),
+						signerId: deviceId, kind: .device, priv: priv.deviceSign)
+					try store.setMeta("devicePqPub", derivedPub)
+					try store.appendAuthEntry(entry)
+					return PqUpgradeResult(
+						deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: false, entryHash: entry.hash)
+				}
+
+				if try store.meta("devicePqPub") != nil {
+					throw VaultError.corrupt("missing devicePq private key")
+				}
+
+				// Generate a fresh X-Wing keypair, re-wrap encPrivKeys under the existing wrap key,
+				// and append set-device-pq in one atomic transaction.
+				let pq = try VaultCrypto.generateXWing()
+				var pqPriv = pq.privateKey
+				defer { SecureBytes.wipe(&pqPriv) }
+				let updatedPriv = PrivKeys(
+					userSign: priv.userSign, userEnc: priv.userEnc,
+					deviceSign: priv.deviceSign, deviceEnc: priv.deviceEnc,
+					devicePq: SecureBytes(pqPriv))
+				let resealed = try wrap.withData { try sealPriv(updatedPriv, under: $0) }
+				let pqPubB64 = pq.publicKey.base64
+				let entry = try signedEntry(
+					chain, .setDevicePq(userId: userId, deviceId: deviceId, devicePqPub: pqPubB64),
+					signerId: deviceId, kind: .device, priv: priv.deviceSign)
+
+				try store.setMeta("devicePqPub", pqPubB64)
+				try store.setMeta("encPrivKeys", resealed)
 				try store.appendAuthEntry(entry)
+				return PqUpgradeResult(
+					deviceId: deviceId, devicePqPub: pqPubB64, alreadyUpgraded: false, entryHash: entry.hash)
 			}
-			return PqUpgradeResult(
-				deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: false, entryHash: entry.hash)
 		}
-
-		// Generate a fresh X-Wing keypair, re-wrap encPrivKeys under the existing wrap key,
-		// and append set-device-pq in one atomic transaction.
-		let pq = try VaultCrypto.generateXWing()
-		var pqPriv = pq.privateKey
-		defer { SecureBytes.wipe(&pqPriv) }
-		let updatedPriv = PrivKeys(
-			userSign: priv.userSign, userEnc: priv.userEnc,
-			deviceSign: priv.deviceSign, deviceEnc: priv.deviceEnc,
-			devicePq: SecureBytes(pqPriv))
-		let resealed = try wrap.withData { try sealPriv(updatedPriv, under: $0) }
-		let pqPubB64 = pq.publicKey.base64
-		let entry = try signedEntry(
-			chain, .setDevicePq(userId: userId, deviceId: deviceId, devicePqPub: pqPubB64),
-			signerId: deviceId, kind: .device, priv: priv.deviceSign)
-
-		try store.transaction(immediate: true) {
-			try store.setMeta("devicePqPub", pqPubB64)
-			try store.setMeta("encPrivKeys", resealed)
-			try store.appendAuthEntry(entry)
-		}
-		return PqUpgradeResult(
-			deviceId: deviceId, devicePqPub: pqPubB64, alreadyUpgraded: false, entryHash: entry.hash)
 	}
 }

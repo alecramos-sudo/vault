@@ -50,10 +50,12 @@ private let schema = """
 	"""
 
 public final class Store: @unchecked Sendable {
+	public let path: String
 	private var db: OpaquePointer?
 	private let lock = NSRecursiveLock()
 
 	public init(path: String) throws {
+		self.path = path
 		var handle: OpaquePointer?
 		guard sqlite3_open(path, &handle) == SQLITE_OK, let h = handle else {
 			let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"

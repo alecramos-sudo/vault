@@ -13,6 +13,14 @@ import Testing
 	import CoreImage.CIFilterBuiltins
 #endif
 
+#if canImport(Darwin)
+	import Darwin
+#elseif canImport(Glibc)
+	import Glibc
+#elseif canImport(Musl)
+	import Musl
+#endif
+
 private let fastKdf = KdfParams.scrypt(salt: Data(repeating: 11, count: 16), n: 1024, r: 8, p: 1, length: 32)
 private let pw = Data("pq-test-pw".utf8)
 
@@ -21,19 +29,29 @@ private func memStore() throws -> Store { try Store(path: ":memory:") }
 private final class MemKeyStore: PlatformKeyStore, @unchecked Sendable {
 	let name = "mem-pq"
 	let bindingMode = "test"
-	var items: [String: Data] = [:]
+	private let lock = NSLock()
+	private var storage: [String: Data] = [:]
+	var getDelayNs: UInt64 = 0
+	var putDelayNs: UInt64 = 0
+	var items: [String: Data] { lock.withLock { storage } }
 	func available() async -> Bool { true }
-	func put(id: String, secret: Data) async throws { items[id] = secret }
-	func get(id: String) async throws -> Data? { items[id] }
-	func delete(id: String) async throws { items[id] = nil }
+	func put(id: String, secret: Data) async throws {
+		if putDelayNs > 0 { try await Task.sleep(nanoseconds: putDelayNs) }
+		lock.withLock { storage[id] = secret }
+	}
+	func get(id: String) async throws -> Data? {
+		if getDelayNs > 0 { try await Task.sleep(nanoseconds: getDelayNs) }
+		return lock.withLock { storage[id] }
+	}
+	func delete(id: String) async throws { lock.withLock { storage[id] = nil } }
 }
 
 // Build a legacy v1-style initialized store (no devicePq in encPrivKeys, no devicePqPub,
 // no createdAtMs on add-device) to test upgrades and backward compatibility.
 private func makeLegacyV1Store(
-	password: Data = pw, keystore: PlatformKeyStore? = nil
+	path: String = ":memory:", password: Data = pw, keystore: PlatformKeyStore? = nil
 ) async throws -> (store: Store, vaultId: String, userId: String, deviceId: String, deviceSignPriv: Data, deviceEncPub: Data) {
-	let store = try memStore()
+	let store = try Store(path: path)
 	let derived = try PasswordKDF.deriveKeys(password: password, params: fastKdf)
 	let us = VaultCrypto.generateEd25519(), ue = VaultCrypto.generateX25519()
 	let ds = VaultCrypto.generateEd25519(), de = VaultCrypto.generateX25519()
@@ -695,6 +713,91 @@ private func makeLegacyV1Store(
 		await #expect(throws: VaultError.corrupt("devicePqPub")) {
 			try await VaultEngine.unlock(store: legacy.store, password: pw, keystore: ks)
 		}
+	}
+
+	@Test func concurrentPqUpgradeAndKeystoreRewrapSerializeCleanly() async throws {
+		let dir = NSTemporaryDirectory() + "vault-keylock-\(UUID().uuidString)"
+		try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(atPath: dir) }
+
+		// 1. Concurrent first-time pqUpgrade across two Store handles on the same DB:
+		// exactly one run generates and publishes set-device-pq; the second observes
+		// alreadyUpgraded == true and both report the same key matching the auth log.
+		let db1 = dir + "/dup-upgrade.db"
+		let ks1 = MemKeyStore()
+		let leg1 = try await makeLegacyV1Store(path: db1, keystore: ks1)
+		let countBefore = try leg1.store.authCount()
+		leg1.store.close()
+		ks1.getDelayNs = 30_000_000
+
+		let s1a = try Store(path: db1), s1b = try Store(path: db1)
+		defer { s1a.close(); s1b.close() }
+		async let upA = VaultEngine.pqUpgrade(store: s1a, password: pw, keystore: ks1)
+		async let upB = VaultEngine.pqUpgrade(store: s1b, password: pw, keystore: ks1)
+		let (rA, rB) = try await (upA, upB)
+		#expect(rA.devicePqPub == rB.devicePqPub)
+		#expect((rA.alreadyUpgraded && !rB.alreadyUpgraded) || (!rA.alreadyUpgraded && rB.alreadyUpgraded))
+		#expect(try s1a.authCount() == countBefore + 1)
+		let m1 = try AuthLog.replay(try s1a.authLog(), expectedVaultId: leg1.vaultId)
+		#expect(m1.members[leg1.userId]?.devices[leg1.deviceId]?.pqPub == rA.devicePqPub)
+		let u1 = try await VaultEngine.unlock(store: s1a, password: pw, keystore: ks1)
+		#expect(await u1.publicKeys.devicePq?.base64 == rA.devicePqPub)
+
+		// 2. Concurrent pqUpgrade + setKeystore(enable: false) and (enable: true):
+		// neither loses devicePq nor leaves encPrivKeys wrapped under a deleted DUK.
+		for disableKeystore in [true, false] {
+			let db2 = dir + "/race-\(disableKeystore).db"
+			let ks2 = MemKeyStore()
+			let leg2 = try await makeLegacyV1Store(path: db2, keystore: ks2)
+			leg2.store.close()
+			ks2.getDelayNs = 30_000_000
+			ks2.putDelayNs = 30_000_000
+
+			let sa = try Store(path: db2), sb = try Store(path: db2)
+			defer { sa.close(); sb.close() }
+			async let up = VaultEngine.pqUpgrade(store: sa, password: pw, keystore: ks2)
+			async let rw = VaultEngine.setKeystore(store: sb, password: pw, enable: !disableKeystore, keystore: ks2)
+			let (upRes, rwRes) = try await (up, rw)
+			#expect(rwRes == (disableKeystore ? "none" : ks2.name))
+			let unlocked = try await VaultEngine.unlock(
+				store: sa, password: pw, keystore: disableKeystore ? nil : ks2)
+			#expect(await unlocked.publicKeys.devicePq?.base64 == upRes.devicePqPub)
+			#expect(try sa.meta("devicePqPub") == upRes.devicePqPub)
+			let m2 = try AuthLog.replay(try sa.authLog(), expectedVaultId: leg2.vaultId)
+			#expect(m2.members[leg2.userId]?.devices[leg2.deviceId]?.pqPub == upRes.devicePqPub)
+		}
+
+		#if !os(Windows)
+			// 3. Cross-process advisory lock verification: holding flock(LOCK_EX) on the
+			// sidecar lockfile blocks pqUpgrade until released.
+			let db3 = dir + "/flock.db"
+			let leg3 = try await makeLegacyV1Store(path: db3)
+			let lockPath = try #require(leg3.store.keyWrapLockPath)
+			let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+			#expect(fd >= 0)
+			#expect(flock(fd, LOCK_EX) == 0)
+
+			final class DoneFlag: @unchecked Sendable {
+				private let lock = NSLock()
+				private var _done = false
+				var done: Bool { lock.withLock { _done } }
+				func mark() { lock.withLock { _done = true } }
+			}
+			let flag = DoneFlag()
+			let task = Task {
+				let r = try await VaultEngine.pqUpgrade(store: leg3.store, password: pw)
+				flag.mark()
+				return r
+			}
+			try await Task.sleep(nanoseconds: 80_000_000)
+			#expect(!flag.done, "pqUpgrade must wait while an external process holds the advisory key lock")
+			_ = flock(fd, LOCK_UN)
+			close(fd)
+			let res3 = try await task.value
+			#expect(flag.done)
+			#expect(!res3.alreadyUpgraded)
+			leg3.store.close()
+		#endif
 	}
 
 	@Test func v2EpochAndSelfGrantRecoveryRoundTripAndContextRejection() async throws {

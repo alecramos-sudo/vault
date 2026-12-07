@@ -550,20 +550,24 @@ extension VaultEngine {
 		if enable, let k = keystore, !(await k.available()) { throw VaultError.keystoreUnavailable(k.name) }
 		guard let kj = try? JSONValue.parse(try requireMeta(store, "kdfParams")) else { throw VaultError.corrupt("kdfParams") }
 		let derived = try PasswordKDF.deriveKeys(password: password, params: try KdfParams(json: kj))
-		let current = try await openWrapKey(store, derived.accountKey, keystore: keystore)
-		let priv: PrivKeys
-		do { priv = try current.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) } }
-		catch let err as VaultError { throw err }
-		catch { throw VaultError.incorrectPassphrase }
-		let oldProvider = try store.meta("keystoreProvider"), oldId = try store.meta("keystoreId")
-		let (wrap, meta) = enable ? try await createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
-		let resealed = try wrap.withData { try sealPriv(priv, under: $0) }
-		try store.transaction {
-			try persistWrapMeta(store, meta)
-			try store.setMeta("encPrivKeys", resealed)
+
+		return try await store.withKeyWrapLock {
+			guard try isInitialized(store) else { throw VaultError.notInitialized }
+			let oldProvider = try store.meta("keystoreProvider"), oldId = try store.meta("keystoreId")
+			let current = try await openWrapKey(store, derived.accountKey, keystore: keystore)
+			let priv: PrivKeys
+			do { priv = try current.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) } }
+			catch let err as VaultError { throw err }
+			catch { throw VaultError.incorrectPassphrase }
+			let (wrap, meta) = enable ? try await createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
+			let resealed = try wrap.withData { try sealPriv(priv, under: $0) }
+			try store.transaction(immediate: true) {
+				try persistWrapMeta(store, meta)
+				try store.setMeta("encPrivKeys", resealed)
+			}
+			if let op = oldProvider, !op.isEmpty, let oid = oldId, let ks = keystore, ks.name == op, oid != meta.id { try await ks.delete(id: oid) }
+			let now = try store.meta("keystoreProvider") ?? ""
+			return now.isEmpty ? "none" : now
 		}
-		if let op = oldProvider, !op.isEmpty, let oid = oldId, let ks = keystore, ks.name == op, oid != meta.id { try await ks.delete(id: oid) }
-		let now = try store.meta("keystoreProvider") ?? ""
-		return now.isEmpty ? "none" : now
 	}
 }
