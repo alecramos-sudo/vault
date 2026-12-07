@@ -30,7 +30,8 @@ let help = """
 	  rotate                       Issue a new key epoch (conflict-free)
 	  device-remove (--device <id> | --user <id>)   Revoke a device or a person, then rotate
 	  pq-status [--relay <url>]    Show device PQ readiness, pending age, and relay capabilities
-	  pq-upgrade [--relay <url>]   Generate an X-Wing key for this device and publish set-device-pq
+	  pq-upgrade [--relay <url>]   Generate an X-Wing key locally and append set-device-pq (sync is
+	                               optional; publishes if --relay or a saved relay is configured)
 
 	Global: --vault <name> selects a vault (default "\(defaultVault)"); --db <path> overrides the file.
 	  --json                       Emit one JSON object per command (machine contract).
@@ -60,7 +61,7 @@ let help = """
 	  keystore (status|enable|disable)   OS-keychain second factor for at-rest keys
 	  run [--env <file>] [--allow-missing] [--mask] -- <cmd> [args...]
 	  run-only [enable]            Show or turn on run-only mode for this box: only run, list,
-	                               vaults, sync and enrollment work; run always masks.
+	                               vaults, sync, pq-status, pq-upgrade and enrollment work; run always masks.
 	                               Also stamps each replica, so the flag follows the database.
 	  --passphrase-file <path>     Read the passphrase from a file (also $VAULT_PASSPHRASE_FILE).
 	                               Refuses symlinks, other owners and group/other permissions.

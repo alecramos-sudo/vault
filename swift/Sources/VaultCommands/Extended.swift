@@ -413,9 +413,9 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		var synced = false
 		var syncNote: String?
 		if let relayURL {
-			var au = try relayAuth(a)
-			au.accessId = au.accessId ?? saved?.accessId
 			do {
+				var au = try relayAuth(a)
+				au.accessId = au.accessId ?? saved?.accessId
 				let engine = try await VaultEngine.unlock(store: store, password: pass, keystore: ks)
 				_ = try await engine.syncWithRelay(url: relayURL, auth: au)
 				synced = true

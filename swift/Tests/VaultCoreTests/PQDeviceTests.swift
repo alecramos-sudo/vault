@@ -173,6 +173,7 @@ private func makeLegacyV1Store(
 			signerId: bobId, kind: .user, priv: bobSign.privateKey)
 		_ = try append(.proveDevice(userId: bobId, deviceId: bobDevId), signerId: bobDevId, kind: .device, priv: bobDevSign.privateKey)
 
+		let badPqDevSign = VaultCrypto.generateEd25519()
 		let badCandidates: [LogEntry] = [
 			// User key cannot sign set-device-pq
 			try AuthLog.makeEntry(
@@ -216,12 +217,12 @@ private func makeLegacyV1Store(
 				parents: AuthLog.heads(chain),
 				body: .setDevicePq(userId: ownerId, deviceId: dev2Id, devicePqPub: pq2.publicKey.base64),
 				signerId: dev2Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
-			// add-device with bad pqPub length
+			// add-device with bad pqPub length (same signing key in deviceId and deviceSignPub)
 			try AuthLog.makeEntry(
 				parents: AuthLog.heads(chain),
 				body: .addDevice(
-					userId: ownerId, deviceId: AuthLog.deviceId(ofSignPub: VaultCrypto.generateEd25519().publicKey.base64),
-					deviceSignPub: VaultCrypto.generateEd25519().publicKey.base64,
+					userId: ownerId, deviceId: AuthLog.deviceId(ofSignPub: badPqDevSign.publicKey.base64),
+					deviceSignPub: badPqDevSign.publicKey.base64,
 					deviceEncPub: dev1Enc.publicKey.base64, devicePqPub: Data(repeating: 7, count: 64).base64),
 				signerId: dev1Id, signerKind: .device, signerPriv: dev1Sign.privateKey),
 		]
@@ -962,40 +963,8 @@ private func makeLegacyV1Store(
 
 			// Legacy v1 vault upgraded via CLI `vault pq-upgrade` (including on a run-only box!)
 			let legacyDb = h + "/vaults/legacy.db"
-			let leg = try await makeLegacyV1Store()
-			// Copy legacy store to disk via SQLite init? Simpler: create legacy store directly on disk.
+			let leg = try await makeLegacyV1Store(path: legacyDb)
 			leg.store.close()
-			let diskLegacy = try Store(path: legacyDb)
-			let derived = try PasswordKDF.deriveKeys(password: pw, params: fastKdf)
-			let us = VaultCrypto.generateEd25519(), ue = VaultCrypto.generateX25519()
-			let ds = VaultCrypto.generateEd25519(), de = VaultCrypto.generateX25519()
-			let uId = AuthLog.deviceId(ofSignPub: us.publicKey.base64)
-			let dId = AuthLog.deviceId(ofSignPub: ds.publicKey.base64)
-			let vId = VaultCrypto.randomBytes(16).hex
-			var c: [LogEntry] = []
-			c.append(try AuthLog.makeEntry(parents: [], body: .genesis(vaultId: vId, userId: uId, userSignPub: us.publicKey.base64, userEncPub: ue.publicKey.base64), signerId: uId, signerKind: .user, signerPriv: us.privateKey))
-			c.append(try AuthLog.makeEntry(parents: AuthLog.heads(c), body: .addDevice(userId: uId, deviceId: dId, deviceSignPub: ds.publicKey.base64, deviceEncPub: de.publicKey.base64), signerId: uId, signerKind: .user, signerPriv: us.privateKey))
-			c.append(try AuthLog.makeEntry(parents: AuthLog.heads(c), body: .proveDevice(userId: uId, deviceId: dId), signerId: dId, signerKind: .device, signerPriv: ds.privateKey))
-			let k1 = VaultCrypto.randomBytes(32)
-			var cl = Clock(deviceId: dId)
-			var g1 = OrderedMap<String, SealedGrant>()
-			g1[de.publicKey.base64] = SealedGrant(try SealedBoxes.seal(k1, to: de.publicKey))
-			let r1 = try Rotation.sign(RotationRecord(epoch: 1, baseEpoch: 0, hlc: try HLCCodec.encode(cl.tick()), deviceId: dId, keyCommit: Rotation.keyCommit(k1), grants: g1, observed: c.map(\.hash), signerId: dId), deviceSignPriv: ds.privateKey)
-			let encP = try derived.accountKey.withData { try VaultEngine.sealPriv([("userSign", us.privateKey), ("userEnc", ue.privateKey), ("deviceSign", ds.privateKey), ("deviceEnc", de.privateKey)], under: $0) }
-			try diskLegacy.transaction {
-				try diskLegacy.setMeta("vaultId", vId)
-				try diskLegacy.setMeta("userId", uId)
-				try diskLegacy.setMeta("deviceId", dId)
-				try diskLegacy.setMeta("kdfParams", fastKdf.json.stringify())
-				try diskLegacy.setMeta("userSignPub", us.publicKey.base64)
-				try diskLegacy.setMeta("userEncPub", ue.publicKey.base64)
-				try diskLegacy.setMeta("deviceSignPub", ds.publicKey.base64)
-				try diskLegacy.setMeta("deviceEncPub", de.publicKey.base64)
-				try diskLegacy.setMeta("encPrivKeys", encP)
-				for e in c { try diskLegacy.appendAuthEntry(e) }
-				try diskLegacy.putRotation(epoch: r1.epoch, deviceId: r1.deviceId, record: r1.serialized)
-			}
-			diskLegacy.close()
 
 			// Enable run-only mode: pq-status and pq-upgrade MUST still work on run-only boxes
 			#expect(await VaultCommands.execute(["--json", "run-only", "enable"], environment: env).exitCode == 0)
@@ -1060,5 +1029,39 @@ private func makeLegacyV1Store(
 			secrets: ["pw"], environment: env)
 		#expect(addOut.exitCode == 0)
 		#expect(addOut.stderr.contains("LEGACY v1 TOKEN"))
+	}
+
+	@Test func pqUpgradeSavedRelayCredentialErrorReturnsLocalResultAndExplicitRelayFails() async throws {
+		let h = tempHome()
+		defer { try? FileManager.default.removeItem(atPath: h) }
+		try FileManager.default.createDirectory(atPath: h + "/vaults", withIntermediateDirectories: true)
+		let env = ["VAULT_HOME": h]
+		let missingTokenFile = h + "/does-not-exist.token"
+
+		// Saved-relay path: unreadable --relay-token-file still commits locally and returns
+		// exit 0 with synced: false, syncError, and entryHash.
+		let savedDb = h + "/vaults/saved.db"
+		let savedLeg = try await makeLegacyV1Store(path: savedDb)
+		try VaultEngine.persistRelay(savedLeg.store, RelayInfo(url: "http://127.0.0.1:1"))
+		savedLeg.store.close()
+		let savedOut = await VaultCommands.execute(
+			["--json", "--passphrase-stdin", "--vault", "saved", "pq-upgrade", "--relay-token-file", missingTokenFile],
+			secrets: ["pq-test-pw"], environment: env)
+		#expect(savedOut.exitCode == 0, "\(savedOut.stdout) \(savedOut.stderr)")
+		let sj = try JSONValue.parse(savedOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+		#expect(sj["ok"] == .bool(true))
+		#expect(sj["alreadyUpgraded"] == .bool(false))
+		#expect(sj["entryHash"]?.string != nil)
+		#expect(sj["synced"] == .bool(false))
+		#expect(sj["syncError"]?.string?.contains("cannot read") == true)
+
+		// Explicit --relay path: unreadable --relay-token-file still fails nonzero.
+		let explicitDb = h + "/vaults/explicit.db"
+		let expLeg = try await makeLegacyV1Store(path: explicitDb)
+		expLeg.store.close()
+		let expOut = await VaultCommands.execute(
+			["--json", "--passphrase-stdin", "--vault", "explicit", "pq-upgrade", "--relay", "http://127.0.0.1:1", "--relay-token-file", missingTokenFile],
+			secrets: ["pq-test-pw"], environment: env)
+		#expect(expOut.exitCode != 0)
 	}
 }
