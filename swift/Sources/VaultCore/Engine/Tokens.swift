@@ -191,7 +191,9 @@ public struct TokenA: WireToken, Equatable {
 	}
 
 	public static func signed(signPub: Data, encPub: Data, pqPub: Data, signPriv: Data) throws -> TokenA {
-		guard signPub.count == 32, encPub.count == 32, pqPub.count == VaultCrypto.xWingPublicKeySize else {
+		guard signPub.count == 32, encPub.count == 32, pqPub.count == VaultCrypto.xWingPublicKeySize,
+			try VaultCrypto.ed25519PublicKey(fromSeed: signPriv) == signPub
+		else {
 			throw VaultCryptoError.invalidKey
 		}
 		let sig = try VaultCrypto.sign(signBytes(signPub: signPub, encPub: encPub, pqPub: pqPub), signPriv)
@@ -383,7 +385,8 @@ public struct InviteToken: WireToken, Equatable {
 	) throws -> InviteToken {
 		guard userSignPub.count == 32, userEncPub.count == 32,
 			deviceSignPub.count == 32, deviceEncPub.count == 32,
-			devicePqPub.count == VaultCrypto.xWingPublicKeySize
+			devicePqPub.count == VaultCrypto.xWingPublicKeySize,
+			try VaultCrypto.ed25519PublicKey(fromSeed: deviceSignPriv) == deviceSignPub
 		else { throw VaultCryptoError.invalidKey }
 		let sig = try VaultCrypto.sign(
 			signBytes(

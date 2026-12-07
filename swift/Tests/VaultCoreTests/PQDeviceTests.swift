@@ -478,11 +478,15 @@ private func makeLegacyV1Store(
 
 		// MITM strips BOTH pqPub and sig from a v2 TokenA -> Stage A enroller treats it as
 		// legacy v1 token, writing add-device with pqPub=nil. New v2 device MUST hard-reject
-		// in deviceConfirm because local store has devicePqPub != enrolled.pqPub.
+		// in deviceConfirm with a message identifying the missing PQ key / authorizer upgrade.
 		let mitmStripped = TokenA(deviceId: a.deviceId, signPub: a.signPub, encPub: a.encPub)
 		let strippedTokenB = try await owner.deviceAdd(mitmStripped)
-		await #expect(throws: VaultError.self) {
-			try await VaultEngine.deviceConfirm(store: s2, password: pw, token: strippedTokenB)
+		do {
+			_ = try await VaultEngine.deviceConfirm(store: s2, password: pw, token: strippedTokenB)
+			Issue.record("expected deviceConfirm to reject missing PQ key")
+		} catch let err as VaultError {
+			#expect(err.description.contains("PQ public key"))
+			#expect(err.description.contains("upgrade the authorizing device"))
 		}
 
 		// MITM swaps encPub on a legacy-stripped TokenA -> deviceConfirm ALSO hard-rejects
@@ -492,6 +496,50 @@ private func makeLegacyV1Store(
 		let encSwapB = try await owner.deviceAdd(mitmEncSwap)
 		await #expect(throws: VaultError.self) {
 			try await VaultEngine.deviceConfirm(store: s3, password: pw, token: encSwapB)
+		}
+
+		// Incomplete PQ pending state (devicePq present in pendingPriv, devicePqPub missing)
+		// MUST be rejected instead of silently falling back to legacy enrollment.
+		let sIncomplete = try memStore()
+		let aInc = try VaultEngine.authNewDevice(store: sIncomplete, password: pw, kdf: fastKdf)
+		try sIncomplete.deleteMeta("devicePqPub")
+		let legacyB = try await owner.deviceAdd(TokenA(deviceId: aInc.deviceId, signPub: aInc.signPub, encPub: aInc.encPub))
+		await #expect(throws: VaultError.corrupt("missing devicePqPub")) {
+			try await VaultEngine.deviceConfirm(store: sIncomplete, password: pw, token: legacyB)
+		}
+
+		// Pure legacy enrollment (both devicePq and devicePqPub absent) still succeeds.
+		let sLegacyDev = try memStore()
+		let legSign = VaultCrypto.generateEd25519(), legEnc = VaultCrypto.generateX25519()
+		let legId = AuthLog.deviceId(ofSignPub: legSign.publicKey.base64)
+		let legDerived = try PasswordKDF.deriveKeys(password: pw, params: fastKdf)
+		let legPending = try legDerived.accountKey.withData {
+			try VaultEngine.sealPriv([("deviceSign", legSign.privateKey), ("deviceEnc", legEnc.privateKey)], under: $0)
+		}
+		try sLegacyDev.transaction {
+			try sLegacyDev.setMeta("pending", "1")
+			try sLegacyDev.setMeta("deviceId", legId)
+			try sLegacyDev.setMeta("kdfParams", fastKdf.json.stringify())
+			try sLegacyDev.setMeta("deviceSignPub", legSign.publicKey.base64)
+			try sLegacyDev.setMeta("deviceEncPub", legEnc.publicKey.base64)
+			try sLegacyDev.setMeta("pendingPriv", legPending)
+		}
+		let legTokenA = TokenA(deviceId: legId, signPub: legSign.publicKey.base64, encPub: legEnc.publicKey.base64)
+		let legTokenB = try await owner.deviceAdd(legTokenA)
+		let legSas = try await VaultEngine.deviceConfirm(store: sLegacyDev, password: pw, token: legTokenB)
+		#expect(legSas == (await owner.enrollmentSas(for: legTokenA)))
+
+		// TokenA.signed and InviteToken.signed reject mismatched Ed25519 signing seeds.
+		let k1 = VaultCrypto.generateEd25519(), k2 = VaultCrypto.generateEd25519()
+		let e1 = VaultCrypto.generateX25519(), pq1 = try VaultCrypto.generateXWing()
+		#expect(throws: VaultCryptoError.invalidKey) {
+			try TokenA.signed(signPub: k1.publicKey, encPub: e1.publicKey, pqPub: pq1.publicKey, signPriv: k2.privateKey)
+		}
+		#expect(throws: VaultCryptoError.invalidKey) {
+			try InviteToken.signed(
+				userSignPub: k1.publicKey, userEncPub: e1.publicKey,
+				deviceSignPub: k2.publicKey, deviceEncPub: e1.publicKey, devicePqPub: pq1.publicKey,
+				deviceSignPriv: k1.privateKey)
 		}
 
 		// InviteToken self-signature tampering is rejected by shareVault
@@ -505,6 +553,15 @@ private func makeLegacyV1Store(
 		await #expect(throws: VaultError.self) { try await owner.shareVault(invNoPq) }
 		var invSwapPq = inv; invSwapPq.devicePqPub = try VaultCrypto.generateXWing().publicKey.base64
 		await #expect(throws: VaultError.self) { try await owner.shareVault(invSwapPq) }
+
+		// Incomplete PQ invite state (devicePq in pendingInvitePriv, devicePqPub missing) MUST reject
+		let sjInc = try memStore()
+		let invInc = try VaultEngine.inviteInit(store: sjInc, password: pw, kdf: fastKdf)
+		let joinInc = try await owner.shareVault(invInc)
+		try sjInc.deleteMeta("devicePqPub")
+		await #expect(throws: VaultError.corrupt("missing devicePqPub")) {
+			try await VaultEngine.joinConfirm(store: sjInc, password: pw, token: joinInc)
+		}
 
 		// Genuine v2 invite -> share -> join succeeds and publishes devicePqPub + createdAtMs
 		let join = try await owner.shareVault(inv)

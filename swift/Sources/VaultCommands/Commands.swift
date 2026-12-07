@@ -42,12 +42,12 @@ let help = """
 	                               Anti-entropy round with the relay (env: VAULT_RELAY_TOKEN,
 	                               CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET; defaults to the saved relay)
 
-	Devices (token handshake)
+	Devices (token handshake; PQ devices require an upgraded authorizer)
 	  auth                         New device: generate keys, print Token A
 	  device-add --token <A> [--relay <url>]   Authorized device: seal grants, print Token B
 	  device-confirm --token <B>   New device: unseal vault key, build replica
 
-	Sharing with other people
+	Sharing with other people (PQ invites require an upgraded admin for SAS match)
 	  invite                       Joiner: generate a user identity, print Invite Token
 	  share --token <invite> [--role member|admin] [--relay <url>]   Admin: print Join Token
 	  join --token <join>          Joiner: validate, add own device, build replica

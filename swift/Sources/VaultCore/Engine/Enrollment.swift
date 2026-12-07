@@ -164,6 +164,8 @@ extension VaultEngine {
 	}
 
 	// `device-confirm` on the new device. Returns the SAS for mutual verification.
+	// Note: enrolling a PQ device requires an upgraded (v2) authorizing device running `device-add`;
+	// a legacy authorizer strips `pqPub` from `add-device` and will be rejected here.
 	public static func deviceConfirm(store: Store, password: Data, token: TokenB, keystore: PlatformKeyStore? = nil) async throws -> String {
 		guard try store.meta("pending") == "1" else { throw VaultError.invalidArgument("run `vault auth` first on this device") }
 		guard let kj = try? JSONValue.parse(try requireMeta(store, "kdfParams")) else { throw VaultError.corrupt("kdfParams") }
@@ -175,6 +177,11 @@ extension VaultEngine {
 		let localPqPubB64 = try store.meta("devicePqPub")
 
 		var deviceSign = Data(), deviceEnc = Data(), devicePq = Data()
+		defer {
+			SecureBytes.wipe(&deviceSign)
+			SecureBytes.wipe(&deviceEnc)
+			SecureBytes.wipe(&devicePq)
+		}
 		do {
 			guard let bj = try? JSONValue.parse(try requireMeta(store, "pendingPriv")), let box = EncodedBox(json: bj) else { throw VaultError.corrupt("pendingPriv") }
 			var pt = try derived.accountKey.withData { try VaultCrypto.aeadDecrypt(key: $0, box: VaultCrypto.decodeBox(box)) }
@@ -182,35 +189,40 @@ extension VaultEngine {
 			let o = try JSONValue.parse(pt)
 			deviceSign = Data(base64: o["deviceSign"]?.string ?? "")
 			deviceEnc = Data(base64: o["deviceEnc"]?.string ?? "")
-			if let pqB64 = o["devicePq"]?.string {
-				let pqRaw = Data(base64: pqB64)
-				guard pqRaw.count == VaultCrypto.xWingPrivateKeySize, pqRaw.base64 == pqB64,
-					let derivedPqPub = try? VaultCrypto.xWingPublicKey(fromIntegrityChecked: pqRaw)
+			if let pqField = o["devicePq"] {
+				guard let pqB64 = pqField.string else { throw VaultError.corrupt("pendingPriv") }
+				devicePq = Data(base64: pqB64)
+				guard devicePq.count == VaultCrypto.xWingPrivateKeySize, devicePq.base64 == pqB64,
+					let derivedPqPub = try? VaultCrypto.xWingPublicKey(fromIntegrityChecked: devicePq)
 				else { throw VaultError.corrupt("pendingPriv") }
-				if let localPqPubB64, localPqPubB64 != derivedPqPub.base64 {
+				guard let localPqPubB64 else {
+					throw VaultError.corrupt("missing devicePqPub")
+				}
+				guard localPqPubB64 == derivedPqPub.base64 else {
 					throw VaultError.corrupt("devicePqPub")
 				}
-				devicePq = pqRaw
 			} else if localPqPubB64 != nil {
 				throw VaultError.corrupt("missing devicePq in pendingPriv")
 			}
 		} catch let err as VaultError {
 			throw err
 		} catch { throw VaultError.incorrectPassphrase }
-		defer {
-			SecureBytes.wipe(&deviceSign)
-			SecureBytes.wipe(&deviceEnc)
-			SecureBytes.wipe(&devicePq)
-		}
 
 		let m = try AuthLog.replay(token.authLog, expectedVaultId: token.vaultId)
 		guard m.vaultId == token.vaultId else { throw VaultError.corrupt("auth log vault does not match the enrollment token") }
 		// Assert all three keys in the auth log match this device's local keys so a MITM
 		// stripping pqPub or swapping encPub/pqPub on the pairing channel is hard-rejected.
 		guard let owner = m.members[token.userId], owner.active, let enrolled = owner.pendingDevices[deviceId],
-			enrolled.signPub == deviceSignPubB64, enrolled.encPub == deviceEncPubB64, enrolled.pqPub == localPqPubB64
+			enrolled.signPub == deviceSignPubB64, enrolled.encPub == deviceEncPubB64
 		else {
 			throw VaultError.notAuthorized("auth log does not authorize this device")
+		}
+		if enrolled.pqPub != localPqPubB64 {
+			if localPqPubB64 != nil && enrolled.pqPub == nil {
+				throw VaultError.notAuthorized(
+					"auth log is missing this device's PQ public key; upgrade the authorizing device before running device-add (or check for a stripped pairing token)")
+			}
+			throw VaultError.notAuthorized("auth log device PQ public key does not match this device")
 		}
 		// Derive the SAS ourselves; echoing a token-supplied string would let a forged
 		// Token B pick it and defeat the comparison.
@@ -285,6 +297,9 @@ extension VaultEngine {
 	// MARK: - cross-user sharing
 
 	// `invite` on the joining person's device: fresh user identity + first device.
+	// Prerequisite: the vault admin running `share` must be upgraded to a PQ-capable (v2)
+	// client before exchanging this invite, so both sides derive the v2 SAS over all three
+	// device public keys (an unupgraded v1 admin computes a v1 SAS that will not match).
 	public static func inviteInit(store: Store, password: Data, kdf: KdfParams? = nil) throws -> InviteToken {
 		guard try !isInitialized(store) else { throw VaultError.invalidArgument("vault already initialized on this device") }
 		let params = kdf ?? .defaultParams()
@@ -346,6 +361,8 @@ extension VaultEngine {
 
 	// `join` on the joiner's device: validate, append the joiner's own add-device +
 	// proof, persist identity. Returns (userId, SAS).
+	// Prerequisite: for PQ invites (`devicePqPub` present), the admin must have run a v2
+	// PQ-capable `share` so both sides compute `sasV2`. Never fall back to v1 SAS here.
 	public static func joinConfirm(
 		store: Store, password: Data, token: JoinToken, keystore: PlatformKeyStore? = nil,
 		now: @escaping @Sendable () -> Int64 = { HLCCodec.nowMillis() }
@@ -367,7 +384,8 @@ extension VaultEngine {
 		} catch { throw VaultError.incorrectPassphrase }
 		if let pqPriv = priv.devicePq {
 			let derivedPub = try pqPriv.withData { try VaultCrypto.xWingPublicKey(fromIntegrityChecked: $0) }
-			if let localPqPubB64, localPqPubB64 != derivedPub.base64 { throw VaultError.corrupt("devicePqPub") }
+			guard let localPqPubB64 else { throw VaultError.corrupt("missing devicePqPub") }
+			guard localPqPubB64 == derivedPub.base64 else { throw VaultError.corrupt("devicePqPub") }
 		} else if localPqPubB64 != nil {
 			throw VaultError.corrupt("missing devicePq in pendingInvitePriv")
 		}

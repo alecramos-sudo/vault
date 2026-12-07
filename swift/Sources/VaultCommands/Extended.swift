@@ -281,7 +281,7 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		var pass = try readPassphrase("New passphrase for this device: ")
 		defer { SecureBytes.wipe(&pass) }
 		let t = try VaultEngine.inviteInit(store: store, password: pass)
-		emit("Invite Token (give to a vault admin to run 'share --token'):\n\n\(t.encoded)\n", [JSONMember("inviteToken", .string(t.encoded)), JSONMember("userId", .string(t.userId))])
+		emit("Invite Token (give to an upgraded PQ-capable vault admin to run 'share --token' so SAS codes match):\n\n\(t.encoded)\n", [JSONMember("inviteToken", .string(t.encoded)), JSONMember("userId", .string(t.userId))])
 
 	case "share":
 		let invite = try readToken(a, as: InviteToken.self)
@@ -305,7 +305,7 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		var pass = try readPassphrase()
 		defer { SecureBytes.wipe(&pass) }
 		let r = try await VaultEngine.joinConfirm(store: store, password: pass, token: token, keystore: try await requestedKeyStore(a))
-		emit("Joined vault as user \(r.userId). Verify SAS matches the admin: \(r.sas)\nRun 'vault sync --relay <url>' to publish your device and pull history.\n",
+		emit("Joined vault as user \(r.userId). Verify SAS matches the admin: \(r.sas)\n(If the SAS does not match, verify the admin ran an upgraded PQ-capable client.)\nRun 'vault sync --relay <url>' to publish your device and pull history.\n",
 			[JSONMember("userId", .string(r.userId)), JSONMember("sas", .string(r.sas))])
 
 	case "recovery-enable":
