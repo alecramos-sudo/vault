@@ -684,6 +684,284 @@ private slots:
         QCOMPARE(backend.totpCode(), QString("222222"));
     }
 
+    void failedDetailLoadClearsPreviousDetailAndAllowsRetry() {
+        class FlakyGetClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            QString failTitle;
+            void getItem(const QString &vault, QByteArray passphrase, const QString &title,
+                         std::function<void(VaultResult<VaultItemDetail>)> callback) override {
+                if (!failTitle.isEmpty() && title == failTitle) {
+                    SecureBuffer::wipe(passphrase);
+                    QTimer::singleShot(0, this, [cb = std::move(callback)]() {
+                        VaultResult<VaultItemDetail> res;
+                        res.error = "simulated detail load error";
+                        cb(std::move(res));
+                    });
+                    return;
+                }
+                FakeVaultClient::getItem(vault, std::move(passphrase), title, std::move(callback));
+            }
+        };
+
+        auto *client = new FlakyGetClient(this);
+        client->addVault("personal", "open-sesame");
+        VaultItemDetail first;
+        first.title = "Item A";
+        first.itemType = "login";
+        first.fields = {{"username", "a@example.com"}};
+        first.passwords = {"secret-a"};
+        client->seedItem("personal", first);
+        VaultItemDetail second;
+        second.title = "Item B";
+        second.itemType = "note";
+        second.fields = {{"notes", "b-notes"}};
+        client->seedItem("personal", second);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailTitle(), QString("Item A"));
+
+        // Failing to load B clears A's detail and keeps the load error visible.
+        client->failTitle = "Item B";
+        backend.selectItem("Item B");
+        QTRY_COMPARE(backend.errorMessage(), QString("simulated detail load error"));
+        QCOMPARE(backend.selectedTitle(), QString("Item B"));
+        QVERIFY(!backend.hasDetail());
+        QVERIFY(!backend.detailReady());
+        QVERIFY(backend.detailTitle().isEmpty());
+        QVERIFY(!backend.hasCachedDetailSecrets());
+
+        // Retrying B succeeds and clears the load error.
+        client->failTitle.clear();
+        backend.selectItem("Item B");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailTitle(), QString("Item B"));
+        QVERIFY(backend.errorMessage().isEmpty());
+    }
+
+    void totpRefreshWaitsUntilSelectedDetailIsReady() {
+        class ControlledClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            bool holdNextGet = false;
+            QList<std::function<void()>> heldGets;
+            QStringList totpRequests;
+
+            void getItem(const QString &vault, QByteArray passphrase, const QString &title,
+                         std::function<void(VaultResult<VaultItemDetail>)> callback) override {
+                if (holdNextGet) {
+                    holdNextGet = false;
+                    heldGets.append([this, vault, passphrase = std::move(passphrase), title,
+                                     cb = std::move(callback)]() mutable {
+                        FakeVaultClient::getItem(vault, std::move(passphrase), title, std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::getItem(vault, std::move(passphrase), title, std::move(callback));
+            }
+
+            void getTotp(const QString &vault, QByteArray passphrase, const QString &title,
+                         std::function<void(VaultResult<TotpInfo>)> callback) override {
+                totpRequests << title;
+                FakeVaultClient::getTotp(vault, std::move(passphrase), title, std::move(callback));
+            }
+        };
+
+        auto *client = new ControlledClient(this);
+        client->addVault("personal", "open-sesame");
+        const qint64 nowEpoch = QDateTime::currentMSecsSinceEpoch();
+        VaultItemDetail itemA;
+        itemA.title = "Item A";
+        itemA.itemType = "login";
+        itemA.fields = {{"totp", "JBSWY3DPEHPK3PXP"}};
+        itemA.otp = {true, "111111", 1, 30, 6, "SHA1", nowEpoch + 80, 0};
+        client->seedItem("personal", itemA);
+
+        VaultItemDetail itemB;
+        itemB.title = "Item B";
+        itemB.itemType = "login";
+        itemB.fields = {{"totp", "NB2W45DFOIZA"}};
+        itemB.otp = {true, "222222", 25, 30, 6, "SHA1", nowEpoch + 25000, 0};
+        client->seedItem("personal", itemB);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.totpCode(), QString("111111"));
+
+        // Deactivate window so A's cached TOTP expires without auto-refreshing.
+        backend.setWindowActive(false);
+        QTest::qWait(120);
+        QVERIFY(!backend.totpValid());
+
+        // Start loading B, and reactivate window before B finishes loading.
+        client->holdNextGet = true;
+        backend.selectItem("Item B");
+        QVERIFY(!backend.detailReady());
+        QCOMPARE(client->heldGets.size(), 1);
+
+        backend.setWindowActive(true);
+        backend.retryTotp();
+        QVERIFY(client->totpRequests.isEmpty());
+
+        // Completing B's detail load exposes B's valid code cleanly.
+        auto resumeB = client->heldGets.takeFirst();
+        resumeB();
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailTitle(), QString("Item B"));
+        QCOMPARE(backend.totpCode(), QString("222222"));
+        backend.copyTotp();
+        QCOMPARE(clipState->text, QString("222222"));
+    }
+
+    void staleRemovalAfterLockAndUnlockRefreshesSameVaultOnly() {
+        class ControlledRemoveClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            bool holdRemove = false;
+            bool holdList = false;
+            QList<std::function<void()>> heldRemoves;
+            QList<std::function<void()>> heldLists;
+
+            void listItems(const QString &vault, QByteArray passphrase,
+                           std::function<void(VaultResult<QList<VaultItemSummary>>)> callback) override {
+                if (holdList) {
+                    holdList = false;
+                    // Snapshot current items before a later remove commits.
+                    VaultResult<QList<VaultItemSummary>> snapshot;
+                    bool captured = false;
+                    FakeVaultClient::listItems(vault, std::move(passphrase),
+                                               [&](VaultResult<QList<VaultItemSummary>> r) {
+                                                   snapshot = std::move(r);
+                                                   captured = true;
+                                               });
+                    QCoreApplication::processEvents();
+                    Q_UNUSED(captured);
+                    heldLists.append([snapshot = std::move(snapshot), cb = std::move(callback)]() mutable {
+                        cb(std::move(snapshot));
+                    });
+                    return;
+                }
+                FakeVaultClient::listItems(vault, std::move(passphrase), std::move(callback));
+            }
+
+            void removeItem(const QString &vault, QByteArray passphrase, const QString &title,
+                            std::function<void(VaultVoidResult)> callback) override {
+                if (holdRemove) {
+                    holdRemove = false;
+                    heldRemoves.append([this, vault, passphrase = std::move(passphrase), title,
+                                        cb = std::move(callback)]() mutable {
+                        FakeVaultClient::removeItem(vault, std::move(passphrase), title, std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::removeItem(vault, std::move(passphrase), title, std::move(callback));
+            }
+        };
+
+        auto *client = new ControlledRemoveClient(this);
+        client->addVault("personal", "open-sesame");
+        client->addVault("work", "work-sesame");
+        VaultItemDetail a;
+        a.title = "Keep Me";
+        a.itemType = "login";
+        a.fields = {{"username", "keep"}};
+        client->seedItem("personal", a);
+        VaultItemDetail b;
+        b.title = "Remove Me";
+        b.itemType = "note";
+        b.fields = {{"notes", "bye"}};
+        client->seedItem("personal", b);
+        VaultItemDetail w;
+        w.title = "Work Item";
+        w.itemType = "note";
+        w.fields = {{"notes", "office"}};
+        client->seedItem("work", w);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        // Case 1: unlock finishes before stale remove commits.
+        client->holdRemove = true;
+        backend.removeItem("Remove Me");
+        QCOMPARE(client->heldRemoves.size(), 1);
+        backend.lock();
+        backend.unlock("open-sesame");
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        auto commitRm1 = client->heldRemoves.takeFirst();
+        commitRm1();
+        QTRY_COMPARE(backend.totalItemCount(), 1);
+        QCOMPARE(backend.detailTitle(), QString("Keep Me"));
+
+        // Case 2: stale remove commits while re-unlock's stale list read is in flight.
+        VaultItemDetail b2;
+        b2.title = "Remove During Unlock";
+        b2.itemType = "note";
+        b2.fields = {{"notes", "bye2"}};
+        client->seedItem("personal", b2);
+        backend.refresh();
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        client->holdRemove = true;
+        backend.removeItem("Remove During Unlock");
+        QCOMPARE(client->heldRemoves.size(), 1);
+        backend.lock();
+
+        client->holdList = true;
+        backend.unlock("open-sesame");
+        QCOMPARE(client->heldLists.size(), 1);
+
+        auto commitRm2 = client->heldRemoves.takeFirst();
+        commitRm2();
+        QTest::qWait(30);
+        auto finishStaleUnlock = client->heldLists.takeFirst();
+        finishStaleUnlock();
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_COMPARE(backend.totalItemCount(), 1);
+
+        // Case 3: stale remove for personal does not disturb a locked session or a different vault.
+        VaultItemDetail b3;
+        b3.title = "Remove Other Vault";
+        b3.itemType = "note";
+        client->seedItem("personal", b3);
+        backend.refresh();
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        client->holdRemove = true;
+        backend.removeItem("Remove Other Vault");
+        QCOMPARE(client->heldRemoves.size(), 1);
+        backend.setSelectedVault("work");
+        backend.unlock("work-sesame");
+        QTRY_COMPARE(backend.detailTitle(), QString("Work Item"));
+
+        auto commitRm3 = client->heldRemoves.takeFirst();
+        commitRm3();
+        QTest::qWait(40);
+        QVERIFY(backend.unlocked());
+        QCOMPARE(backend.selectedVault(), QString("work"));
+        QCOMPARE(backend.totalItemCount(), 1);
+        QCOMPARE(backend.detailTitle(), QString("Work Item"));
+    }
+
     void editRejectsReservedKeysAndSubmitsOnlyChangedFields() {
         auto *client = makeTestClient(this);
         auto clipState = std::make_shared<FakeClipboardAdapter::State>();
@@ -697,12 +975,48 @@ private slots:
 
         // Reserved internal keys and '=' are rejected with editFailed.
         QSignalSpy failSpy(&backend, &Backend::editFailed);
-        for (const char *badKey : {"__deleted__", "__type__", "__custom__", "title", "password", "a=b"}) {
+        for (const char *badKey : {"__deleted__", "__type__", "title", "password", "a=b"}) {
             backend.editItem("Example Mail", "login",
                              {QVariantMap{{"key", QString::fromLatin1(badKey)}, {"value", "1"}, {"isNew", true}}}, "");
         }
-        QCOMPARE(failSpy.count(), 6);
+        QCOMPARE(failSpy.count(), 5);
         QCOMPARE(backend.totalItemCount(), 2);
+
+        // Ordinary double-underscore keys such as __custom__ remain editable and persist.
+        auto detailFieldValue = [&backend](const QString &key) -> QString {
+            for (const QVariant &v : backend.detailFields()) {
+                const QVariantMap row = v.toMap();
+                if (row.value("key").toString() == key)
+                    return row.value("value").toString();
+            }
+            return {};
+        };
+
+        QSignalSpy customOkSpy(&backend, &Backend::editSucceeded);
+        backend.editItem("Example Mail", "login",
+                         {QVariantMap{{"key", "__custom__"}, {"value", "ordinary-value"}, {"isNew", true}}}, "");
+        QTRY_COMPARE(customOkSpy.count(), 1);
+        QTRY_COMPARE(detailFieldValue("__custom__"), QString("ordinary-value"));
+
+        // Existing fields with leading/trailing spaces preserve their exact key
+        // without overwriting a distinct trimmed sibling key, while new keys trim.
+        client->updateItemField("personal", "Example Mail", "team", "core");
+        client->updateItemField("personal", "Example Mail", " team ", "padded-old");
+        backend.refresh();
+        QTRY_COMPARE(detailFieldValue(" team "), QString("padded-old"));
+
+        QSignalSpy keyOkSpy(&backend, &Backend::editSucceeded);
+        backend.editItem(
+            "Example Mail", "login",
+            {
+                QVariantMap{{"key", " team "}, {"value", "padded-new"}, {"originalValue", "padded-old"}, {"isNew", false}},
+                QVariantMap{{"key", "  fresh_key  "}, {"value", "normalized"}, {"originalValue", ""}, {"isNew", true}},
+            },
+            "");
+        QTRY_COMPARE(keyOkSpy.count(), 1);
+        QTRY_COMPARE(detailFieldValue(" team "), QString("padded-new"));
+        QCOMPARE(detailFieldValue("team"), QString("core"));
+        QCOMPARE(detailFieldValue("fresh_key"), QString("normalized"));
 
         // Simulate an external CLI update to `url` while editor holds the old snapshot.
         client->updateItemField("personal", "Example Mail", "url", "https://cli-updated.example.com");

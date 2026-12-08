@@ -1047,7 +1047,7 @@ ApplicationWindow {
 
         function isReservedFieldKey(key) {
             return key === "title" || key === "password" || key === "__deleted__"
-                   || key === "__type__" || key.indexOf("__") === 0
+                   || key === "__type__"
         }
 
         onOpened: {

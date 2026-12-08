@@ -106,11 +106,11 @@ private slots:
         QVERIFY2(totpRes.ok, qPrintable(totpRes.error));
         QCOMPARE(totpRes.value.code.size(), 6);
 
-        // edit item
+        // edit item (including ordinary __custom__ field)
         done = false;
         VaultVoidResult editRes;
         client.editItem(vaultName, passphrase, "Sample Login", "login",
-                        {{"username", "updated@example.com"}},
+                        {{"username", "updated@example.com"}, {"__custom__", "ordinary-field"}},
                         [&](VaultVoidResult r) {
                             editRes = std::move(r);
                             done = true;
@@ -128,6 +128,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
         QVERIFY2(afterEditRes.ok, qPrintable(afterEditRes.error));
         QCOMPARE(afterEditRes.value.fields.value("username"), QString("updated@example.com"));
+        QCOMPARE(afterEditRes.value.fields.value("__custom__"), QString("ordinary-field"));
 
         // remove item
         done = false;

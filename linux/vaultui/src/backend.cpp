@@ -58,7 +58,7 @@ Backend::Backend(VaultClient *client, SecretClipboard *clipboard, QObject *paren
 
     m_totpRetryTimer.setSingleShot(true);
     connect(&m_totpRetryTimer, &QTimer::timeout, this, [this] {
-        if (m_unlocked && m_hasDetail && m_hasTotp)
+        if (detailReady() && m_hasTotp)
             refreshTotp(false);
     });
 
@@ -288,6 +288,7 @@ void Backend::setSelectedVault(const QString &vault) {
     } else if (m_unlockInFlight) {
         ++m_sessionGeneration;
         m_unlockInFlight = false;
+        m_refreshAfterUnlock = false;
         setBusy(false);
         setError({});
     }
@@ -302,6 +303,7 @@ void Backend::unlock(const QString &passphrase) {
     QByteArray candidate = passphrase.toUtf8();
     QByteArray forClient = candidate;
     m_unlockInFlight = true;
+    m_refreshAfterUnlock = false;
     setBusy(true);
     setError({});
     setStatus(StatusKind::None);
@@ -319,6 +321,7 @@ void Backend::unlock(const QString &passphrase) {
                             self->m_unlockInFlight = false;
                             self->setBusy(false);
                             if (!result.ok) {
+                                self->m_refreshAfterUnlock = false;
                                 SecureBuffer::wipe(candidate);
                                 SecureBuffer::wipe(self->m_passphrase);
                                 self->setError(result.error);
@@ -334,6 +337,10 @@ void Backend::unlock(const QString &passphrase) {
                             emit self->unlockedChanged();
 
                             self->rebuildFilteredItems({}, {}, true);
+                            if (self->m_refreshAfterUnlock) {
+                                self->m_refreshAfterUnlock = false;
+                                self->refresh();
+                            }
                         });
 }
 
@@ -352,6 +359,7 @@ void Backend::lockInternal(bool dueToIdle) {
     const bool wasUnlocked = m_unlocked;
     m_unlocked = false;
     m_unlockInFlight = false;
+    m_refreshAfterUnlock = false;
     setBusy(false);
     setError({});
 
@@ -554,13 +562,7 @@ void Backend::selectIndex(int index) {
     selectItem(row.value("title").toString());
 }
 
-void Backend::clearDetail() {
-    ++m_detailGeneration;
-    ++m_totpGeneration;
-    m_totpTimer.stop();
-    m_totpRetryTimer.stop();
-    m_detailLoading = false;
-    m_loadingItemId.clear();
+void Backend::clearDetailData() {
     m_hasDetail = false;
     m_detailTitle.clear();
     m_detailItemId.clear();
@@ -580,6 +582,16 @@ void Backend::clearDetail() {
     m_totpInFlight = false;
     m_totpFailed = false;
     m_totpRetryCount = 0;
+}
+
+void Backend::clearDetail() {
+    ++m_detailGeneration;
+    ++m_totpGeneration;
+    m_totpTimer.stop();
+    m_totpRetryTimer.stop();
+    m_detailLoading = false;
+    m_loadingItemId.clear();
+    clearDetailData();
     emit detailChanged();
     emit totpChanged();
 }
@@ -609,6 +621,9 @@ void Backend::loadDetail(const QString &itemId, const QString &rawTitle) {
     m_totpInFlight = false;
     m_totpFailed = false;
     m_totpRetryCount = 0;
+    const bool switchingItem = m_hasDetail && (m_detailItemId != itemId || m_detailTitle != rawTitle);
+    if (switchingItem)
+        clearDetailData();
     m_detailLoading = true;
     m_loadingItemId = itemId;
     if (m_passwordRevealed) {
@@ -616,6 +631,8 @@ void Backend::loadDetail(const QString &itemId, const QString &rawTitle) {
         emit passwordRevealedChanged();
     }
     emit detailChanged();
+    if (switchingItem)
+        emit totpChanged();
 
     QPointer<Backend> self(this);
     m_client->getItem(m_selectedVault, m_passphrase, rawTitle,
@@ -631,8 +648,8 @@ void Backend::loadDetail(const QString &itemId, const QString &rawTitle) {
                           self->m_loadingItemId.clear();
                           if (!result.ok) {
                               cleanup();
+                              self->clearDetail();
                               self->setError(result.error);
-                              emit self->detailChanged();
                               return;
                           }
 
@@ -644,6 +661,8 @@ void Backend::loadDetail(const QString &itemId, const QString &rawTitle) {
                               return;
                           }
 
+                          ++self->m_totpGeneration;
+                          self->setError({});
                           for (QByteArray &pw : self->m_rawDetailPasswords)
                               SecureBuffer::wipe(pw);
                           self->m_rawDetailPasswords.clear();
@@ -714,7 +733,7 @@ void Backend::scheduleTotpRetry() {
 }
 
 void Backend::refreshTotp(bool force) {
-    if (!m_unlocked || !m_hasDetail || !m_hasTotp || m_detailTitle.isEmpty())
+    if (!detailReady() || !m_hasTotp || m_detailTitle.isEmpty())
         return;
     if (!force && m_totpInFlight)
         return;
@@ -769,7 +788,7 @@ void Backend::refreshTotp(bool force) {
 }
 
 void Backend::retryTotp() {
-    if (!m_unlocked || !m_hasDetail || !m_hasTotp)
+    if (!detailReady() || !m_hasTotp)
         return;
     noteActivity();
     m_totpRetryCount = 0;
@@ -779,7 +798,7 @@ void Backend::retryTotp() {
 }
 
 void Backend::updateTotpTimer() {
-    if (m_unlocked && m_hasTotp && m_windowActive && totpValid())
+    if (detailReady() && m_hasTotp && m_windowActive && totpValid())
         m_totpTimer.start();
     else
         m_totpTimer.stop();
@@ -926,14 +945,18 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
     const bool matchesLoadedDetail = (m_hasDetail && m_detailTitle == title);
     for (const QVariant &entry : fields) {
         const QVariantMap map = entry.toMap();
-        const QString key = map.value("key").toString().trimmed();
+        const bool isNew = map.value("isNew").toBool();
+        const QString rawKey = map.value("key").toString();
+        const QString key = isNew ? rawKey.trimmed() : rawKey;
         const QString value = map.value("value").toString();
 
         if (containsLineBreak(key) || containsLineBreak(value)) {
             fail(tr("Field names and values cannot contain line breaks."));
             return;
         }
-        if (key.isEmpty() || key.contains(QLatin1Char('='))) {
+        const bool emptyOrUnbackedBlank =
+            key.isEmpty() || (!isNew && key.trimmed().isEmpty() && (!matchesLoadedDetail || !m_rawDetailFields.contains(key)));
+        if (emptyOrUnbackedBlank || key.contains(QLatin1Char('='))) {
             fail(tr("Field names cannot be empty or contain '='."));
             return;
         }
@@ -943,7 +966,7 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
             return;
         }
 
-        if (map.contains("originalValue") && !map.value("isNew").toBool()) {
+        if (map.contains("originalValue") && !isNew) {
             if (value == map.value("originalValue").toString())
                 continue;
         } else if (matchesLoadedDetail && m_rawDetailFields.contains(key)) {
@@ -1001,10 +1024,22 @@ void Backend::removeItem(const QString &title) {
     setError({});
 
     const quint64 gen = m_sessionGeneration;
+    const QString vault = m_selectedVault;
     QPointer<Backend> self(this);
-    m_client->removeItem(m_selectedVault, m_passphrase, title,
-                         [self, gen, title](VaultVoidResult result) {
-                             if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
+    m_client->removeItem(vault, m_passphrase, title,
+                         [self, gen, vault, title](VaultVoidResult result) {
+                             if (!self)
+                                 return;
+                             if (gen != self->m_sessionGeneration) {
+                                 if (result.ok && self->m_selectedVault == vault) {
+                                     if (self->m_unlocked)
+                                         self->refresh();
+                                     else if (self->m_unlockInFlight)
+                                         self->m_refreshAfterUnlock = true;
+                                 }
+                                 return;
+                             }
+                             if (!self->m_unlocked)
                                  return;
                              self->setBusy(false);
                              if (!result.ok) {
@@ -1033,7 +1068,7 @@ void Backend::setWindowActive(bool active) {
     if (m_windowActive == active)
         return;
     m_windowActive = active;
-    if (active && m_unlocked && m_hasTotp) {
+    if (active && detailReady() && m_hasTotp) {
         if (!totpValid()) {
             clearTotpCode();
             emit totpChanged();

@@ -22,8 +22,7 @@ inline qint64 monotonicNowMs() {
 namespace VaultFields {
 
 inline bool isReservedInternalKey(const QString &key) {
-    return key == QLatin1String("__deleted__") || key == QLatin1String("__type__")
-        || key.startsWith(QLatin1String("__"));
+    return key == QLatin1String("__deleted__") || key == QLatin1String("__type__");
 }
 
 } // namespace VaultFields

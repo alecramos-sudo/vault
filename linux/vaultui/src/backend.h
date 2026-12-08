@@ -177,6 +177,7 @@ private:
     qint64 totpRemainingMs() const;
     void clearTotpCode();
     void scheduleTotpRetry();
+    void clearDetailData();
     void clearDetail();
     void wipeAllSecrets();
     void lockInternal(bool dueToIdle);
@@ -191,6 +192,7 @@ private:
 
     bool m_unlocked = false;
     bool m_unlockInFlight = false;
+    bool m_refreshAfterUnlock = false;
     bool m_busy = false;
     bool m_windowActive = true;
     QStringList m_vaults;
