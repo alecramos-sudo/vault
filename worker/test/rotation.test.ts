@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { deviceIdOf, entryHash, makeEntry, replay } from "../src/core/authlog.ts";
+import { deviceIdOf, entryHash, makeEntry, replay, type LogEntry } from "../src/core/authlog.ts";
 import * as crypto from "../src/core/crypto.ts";
 import {
 	SEALED_V2_MIN_ENVELOPE_BYTES,
@@ -227,4 +227,125 @@ test("frozen v1 rotation and crypto vectors remain unchanged", () => {
 		assert.equal(rotationBytes(unsigned).toString("base64"), info.bytes);
 		assert.equal(JSON.stringify(info.record), info.serialized);
 	}
+});
+
+test("rotationBytes canonicalizes grant field order identically to Swift", () => {
+	const authVectors = loadJson<{ vaultId: string; entries: LogEntry[] }>(
+		"../../protocol/vectors/auth.json",
+	);
+	const rotVectors = loadJson<{
+		records: Array<{ record: RotationRecord; serialized: string; bytes: string }>;
+	}>("../../protocol/vectors/rotation.json");
+	const membership = replay(authVectors.entries, authVectors.vaultId);
+	const info = rotVectors.records[0]!;
+
+	// Rewrite every v1 grant in non-canonical key order (tag, ct, iv, ephPub).
+	const reorderedGrants: Record<string, Record<string, string>> = {};
+	for (const [recipient, grant] of Object.entries(info.record.grants)) {
+		assert.equal(isSealedGrantV2(grant), false);
+		if (isSealedGrantV2(grant)) continue;
+		reorderedGrants[recipient] = {
+			tag: grant.tag,
+			ct: grant.ct,
+			iv: grant.iv,
+			ephPub: grant.ephPub,
+		};
+	}
+	const reorderedRaw = JSON.stringify({ ...info.record, grants: reorderedGrants });
+	assert.notEqual(reorderedRaw, info.serialized);
+
+	const parsed = parseRotation(reorderedRaw);
+	assert.ok(parsed);
+	for (const grant of Object.values(parsed.grants)) {
+		assert.deepEqual(Object.keys(grant), ["tag", "ct", "iv", "ephPub"]);
+	}
+	assert.equal(wellFormedRotation(parsed), true);
+	const { sig: _sig, ...parsedUnsigned } = parsed;
+	assert.equal(rotationBytes(parsedUnsigned).toString("base64"), info.bytes);
+	assert.equal(rotationVerifiable(parsed, membership), true);
+	assert.equal(rotationAuthentic(parsed, membership), true);
+
+	// Conversely, a signature over non-canonical grant bytes must be rejected.
+	const ownerSign = crypto.generateEd25519();
+	const ownerEnc = crypto.generateX25519();
+	const devSign = crypto.generateEd25519();
+	const devEnc = crypto.generateX25519();
+	const vaultId = "fedcba9876543210fedcba9876543210";
+	const userId = "owner";
+	const deviceId = deviceIdOf(devSign.publicKey.toString("base64"));
+	const genesis = makeEntry(
+		[],
+		{
+			type: "genesis",
+			vaultId,
+			userId,
+			userSignPub: ownerSign.publicKey.toString("base64"),
+			userEncPub: ownerEnc.publicKey.toString("base64"),
+			role: "owner",
+		},
+		userId,
+		"user",
+		ownerSign.privateKey,
+	);
+	const addDev = makeEntry(
+		[entryHash(genesis)],
+		{
+			type: "add-device",
+			userId,
+			deviceId,
+			deviceSignPub: devSign.publicKey.toString("base64"),
+			deviceEncPub: devEnc.publicKey.toString("base64"),
+		},
+		userId,
+		"user",
+		ownerSign.privateKey,
+	);
+	const proveDev = makeEntry(
+		[entryHash(addDev)],
+		{ type: "prove-device", userId, deviceId },
+		deviceId,
+		"device",
+		devSign.privateKey,
+	);
+	const freshMembership = replay([genesis, addDev, proveDev], vaultId);
+
+	const canonGrant = encodeGrant(seal(Buffer.alloc(32, 3), devEnc.publicKey));
+	const oddGrant = {
+		tag: canonGrant.tag,
+		ct: canonGrant.ct,
+		iv: canonGrant.iv,
+		ephPub: canonGrant.ephPub,
+	};
+	const unsignedOdd: Omit<RotationRecord, "sig"> = {
+		epoch: 1,
+		baseEpoch: 0,
+		hlc: `0000000000001-0000-${deviceId}`,
+		deviceId,
+		keyCommit: keyCommit(Buffer.alloc(32, 3)),
+		grants: { [devEnc.publicKey.toString("base64")]: oddGrant },
+		observed: [],
+		signerId: deviceId,
+	};
+	const nonCanonicalRawBytes = Buffer.from(JSON.stringify(unsignedOdd), "utf8");
+	assert.notDeepEqual(rotationBytes(unsignedOdd), nonCanonicalRawBytes);
+	const badSig = crypto.sign(nonCanonicalRawBytes, devSign.privateKey).toString("base64");
+	const badRecord: RotationRecord = { ...unsignedOdd, sig: badSig };
+	assert.equal(verifyRotation(badRecord, devSign.publicKey), false);
+	assert.equal(rotationVerifiable(badRecord, freshMembership), false);
+	assert.equal(rotationAuthentic(badRecord, freshMembership), false);
+
+	// Canonical signing succeeds even when grant fields arrive reordered.
+	const goodSig = crypto.sign(rotationBytes(unsignedOdd), devSign.privateKey).toString("base64");
+	const goodRecord: RotationRecord = { ...unsignedOdd, sig: goodSig };
+	assert.equal(verifyRotation(goodRecord, devSign.publicKey), true);
+	assert.equal(rotationVerifiable(goodRecord, freshMembership), true);
+	assert.equal(rotationAuthentic(goodRecord, freshMembership), true);
+
+	// rotationBytes also canonicalizes v2 grants to {"v":2,"box":...}.
+	const v2Vectors = loadJson<CryptoV2Vectors>("../../protocol/vectors/crypto-v2.json");
+	const v2Grant = v2Vectors.sealedV2[0]!.grant as SealedGrantV2;
+	const swappedV2 = { box: v2Grant.box, v: 2 } as unknown as SealedGrantV2;
+	const v2Canon = rotationBytes({ ...unsignedOdd, grants: { [deviceId]: v2Grant } });
+	const v2Swapped = rotationBytes({ ...unsignedOdd, grants: { [deviceId]: swappedV2 } });
+	assert.deepEqual(v2Swapped, v2Canon);
 });

@@ -170,6 +170,65 @@ private func jsonEqual(_ a: JSONValue, _ b: JSONValue) -> Bool { a.stringify() =
 		#expect(checked == 9)
 	}
 
+	@Test func v1GrantFieldOrderCanonicalizesIdenticallyToWorker() throws {
+		let m = try membership()
+		let info = r.at("records").items[0]
+		let canonical = info.at("record")
+		let origGrants = try #require(canonical["grants"]?.members)
+		#expect(!origGrants.isEmpty)
+
+		// Rewrite every v1 grant in non-canonical key order (tag, ct, iv, ephPub).
+		let reorderedGrants: [JSONMember] = origGrants.map { entry in
+			let g = entry.value
+			return JSONMember(
+				entry.key,
+				.object([
+					JSONMember("tag", g["tag"]!),
+					JSONMember("ct", g["ct"]!),
+					JSONMember("iv", g["iv"]!),
+					JSONMember("ephPub", g["ephPub"]!),
+				]))
+		}
+		let reorderedObj = JSONValue.object([
+			JSONMember("epoch", canonical["epoch"]!),
+			JSONMember("baseEpoch", canonical["baseEpoch"]!),
+			JSONMember("hlc", canonical["hlc"]!),
+			JSONMember("deviceId", canonical["deviceId"]!),
+			JSONMember("keyCommit", canonical["keyCommit"]!),
+			JSONMember("grants", .object(reorderedGrants)),
+			JSONMember("observed", canonical["observed"]!),
+			JSONMember("signerId", canonical["signerId"]!),
+			JSONMember("sig", canonical["sig"]!),
+		])
+		let reorderedRaw = reorderedObj.stringify()
+		#expect(reorderedRaw != info.str("serialized"))
+
+		let parsed = try #require(RotationRecord.parse(reorderedRaw))
+		#expect(parsed.signedBytes.base64 == info.str("bytes"))
+		#expect(Rotation.verifiable(parsed, m))
+		#expect(Rotation.authentic(parsed, m))
+
+		// Conversely, a signature over non-canonical grant bytes must be rejected.
+		let signSeed = VaultCrypto.sha256("vault-vector/owner-dev/sign")
+		let signPub = try VaultCrypto.ed25519PublicKey(fromSeed: signSeed)
+		let nonCanonicalUnsigned = JSONValue.object([
+			JSONMember("epoch", canonical["epoch"]!),
+			JSONMember("baseEpoch", canonical["baseEpoch"]!),
+			JSONMember("hlc", canonical["hlc"]!),
+			JSONMember("deviceId", canonical["deviceId"]!),
+			JSONMember("keyCommit", canonical["keyCommit"]!),
+			JSONMember("grants", .object(reorderedGrants)),
+			JSONMember("observed", canonical["observed"]!),
+			JSONMember("signerId", canonical["signerId"]!),
+		])
+		let badSig = try VaultCrypto.sign(nonCanonicalUnsigned.serialized(), signSeed).base64
+		let badRaw = JSONValue.object(nonCanonicalUnsigned.members! + [JSONMember("sig", .string(badSig))]).stringify()
+		let badParsed = try #require(RotationRecord.parse(badRaw))
+		#expect(!Rotation.verify(badParsed, signerPub: signPub))
+		#expect(!Rotation.verifiable(badParsed, m))
+		#expect(!Rotation.authentic(badParsed, m))
+	}
+
 	@Test func malformedRecordsAreRejected() {
 		for bad in [
 			#"{"epoch":0,"baseEpoch":-1,"hlc":"h","deviceId":"d","keyCommit":"k","grants":{},"observed":[],"signerId":"d","sig":"s"}"#,
