@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Vault
+Name[da]=Vault
+Name[ar]=Vault
+Comment=Local-first encrypted password manager
+Comment[da]=Lokal krypteret adgangskodehåndtering
+Comment[ar]=مدير كلمات مرور مشفّر ومحلي
+Exec=vaultui %f
+Icon=vaultui
+Terminal=false
+Categories=Utility;Security;
+StartupWMClass=vaultui

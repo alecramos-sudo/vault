@@ -1,0 +1,699 @@
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "backend.h"
+#include "fakevaultclient.h"
+#include "processvaultclient.h"
+#include "secretclipboard.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+bool writeFile(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+int countLines(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// A hyprctl that answers with response.json beside it and counts its calls.
+QString fakeHyprctl(const QString &directory) {
+    const QString command = directory + "/hyprctl";
+    writeFile(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
+                           + "/response.json'\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+class FakeClipboardAdapter : public ClipboardAdapter {
+public:
+    struct State {
+        QString text;
+        QString lastMime;
+        QByteArray lastMimeValue;
+        int clearCount = 0;
+    };
+
+    explicit FakeClipboardAdapter(std::shared_ptr<State> state) : m_state(std::move(state)) {}
+
+    void setSecret(const QString &text, const QString &hintMime, const QByteArray &hintValue) override {
+        m_state->text = text;
+        m_state->lastMime = hintMime;
+        m_state->lastMimeValue = hintValue;
+    }
+
+    QString currentText() const override { return m_state->text; }
+
+    void clear() override {
+        m_state->text.clear();
+        m_state->clearCount++;
+    }
+
+private:
+    std::shared_ptr<State> m_state;
+};
+
+FakeVaultClient *makeTestClient(QObject *parent = nullptr) {
+    auto *client = new FakeVaultClient(parent);
+    client->addVault("personal", "open-sesame");
+
+    VaultItemDetail mail;
+    mail.title = "Example Mail";
+    mail.itemType = "login";
+    mail.fields = {
+        {"username", "user@example.com"},
+        {"url", "https://mail.example.com"},
+        {"totp", "JBSWY3DPEHPK3PXP"},
+    };
+    mail.passwords = {"pw-alpha-1"};
+    mail.otp = {true, "482910", 25, 30, 6, "SHA1"};
+    client->seedItem("personal", mail);
+
+    VaultItemDetail note;
+    note.title = "Recovery Note";
+    note.itemType = "note";
+    note.fields = {{"notes", "Offline sheet"}};
+    client->seedItem("personal", note);
+    return client;
+}
+
+void typeText(QWindow *window, const QString &text) {
+    for (const QChar ch : text)
+        QTest::keyClick(window, ch.toLatin1());
+}
+
+} // namespace
+
+class VaultTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase() { QQuickStyle::setStyle("Material"); }
+
+    void unlockFailsWithWrongPassphrase() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.vaults(), QStringList{"personal"});
+
+        backend.unlock("wrong-pass");
+        QTRY_VERIFY(!backend.errorMessage().isEmpty());
+        QVERIFY(!backend.unlocked());
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(backend.filteredItems().isEmpty());
+    }
+
+    void lockWipesStateAndPassphrase() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_VERIFY(backend.hasDetail());
+        QVERIFY(backend.hasCachedPassphrase());
+        QCOMPARE(backend.detailTitle(), QString("Example Mail"));
+        QCOMPARE(backend.detailUsername(), QString("user@example.com"));
+        QCOMPARE(backend.detailPasswords(), QStringList{"pw-alpha-1"});
+        QVERIFY(backend.hasTotp());
+
+        backend.togglePasswordRevealed();
+        QVERIFY(backend.passwordRevealed());
+        backend.setSearchQuery("mail");
+        QCOMPARE(backend.searchQuery(), QString("mail"));
+
+        backend.lock();
+        QVERIFY(!backend.unlocked());
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(!backend.hasDetail());
+        QVERIFY(backend.filteredItems().isEmpty());
+        QVERIFY(backend.detailTitle().isEmpty());
+        QVERIFY(backend.detailUsername().isEmpty());
+        QVERIFY(backend.detailPasswords().isEmpty());
+        QVERIFY(backend.detailFields().isEmpty());
+        QVERIFY(!backend.passwordRevealed());
+        QVERIFY(!backend.hasTotp());
+        QVERIFY(backend.totpCode().isEmpty());
+        QVERIFY(backend.searchQuery().isEmpty());
+        QVERIFY(backend.selectedTitle().isEmpty());
+    }
+
+    void idleAutoLockWipesPassphraseAndActivityExtendsIt() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+        backend.setIdleTimeoutMs(180);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.unlocked());
+        QVERIFY(backend.hasCachedPassphrase());
+
+        // Activity restarts the idle timer before it expires.
+        QTest::qWait(100);
+        backend.noteActivity();
+        QTest::qWait(100);
+        QVERIFY(backend.unlocked());
+        QVERIFY(backend.hasCachedPassphrase());
+
+        // Letting the timer elapse locks the vault and wipes the passphrase.
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.unlocked(), 1000);
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(!backend.hasDetail());
+        QVERIFY(backend.filteredItems().isEmpty());
+        QVERIFY(!backend.statusMessage().isEmpty());
+    }
+
+    void clipboardClearsOnlyWhenUnchangedAndSetsHintMime() {
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        SecretClipboard clipboard(std::make_unique<FakeClipboardAdapter>(clipState), 80);
+
+        // Copying sets the password-manager hint MIME type and clears after timeout.
+        clipboard.copySecret("s3cret-value");
+        QCOMPARE(clipState->text, QString("s3cret-value"));
+        QCOMPARE(clipState->lastMime, QString("x-kde-passwordManagerHint"));
+        QCOMPARE(clipState->lastMimeValue, QByteArray("secret"));
+        QVERIFY(clipboard.hasPendingClear());
+
+        QTRY_VERIFY_WITH_TIMEOUT(!clipboard.hasPendingClear(), 1000);
+        QVERIFY(clipState->text.isEmpty());
+        QCOMPARE(clipState->clearCount, 1);
+
+        // If another app overwrites the clipboard before timeout, do not clear it.
+        clipboard.copySecret("second-secret");
+        QCOMPARE(clipState->text, QString("second-secret"));
+        clipState->text = "user copied something else";
+        QTRY_VERIFY_WITH_TIMEOUT(!clipboard.hasPendingClear(), 1000);
+        QCOMPARE(clipState->text, QString("user copied something else"));
+        QCOMPARE(clipState->clearCount, 1);
+    }
+
+    void searchAddEditRemoveAndCopyActionsWork() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_COMPARE(backend.filteredItems().size(), 2);
+        QTRY_VERIFY(backend.hasDetail());
+
+        // Copy username, password, and TOTP all go through SecretClipboard with hint MIME.
+        backend.copyUsername();
+        QCOMPARE(clipState->text, QString("user@example.com"));
+        QCOMPARE(clipState->lastMime, QString("x-kde-passwordManagerHint"));
+
+        backend.copyPassword(0);
+        QCOMPARE(clipState->text, QString("pw-alpha-1"));
+
+        backend.copyTotp();
+        QCOMPARE(clipState->text, QString("482910"));
+
+        // Search filters items case-insensitively.
+        backend.setSearchQuery("recovery");
+        QCOMPARE(backend.filteredItems().size(), 1);
+        QTRY_COMPARE(backend.detailTitle(), QString("Recovery Note"));
+
+        backend.setSearchQuery("");
+        QCOMPARE(backend.filteredItems().size(), 2);
+
+        // Add item.
+        backend.addItem("VPN", "login", "vpn-user", "vpn-pass", "", "https://vpn.example.com", "");
+        QTRY_COMPARE(backend.filteredItems().size(), 3);
+        QTRY_COMPARE(backend.detailTitle(), QString("VPN"));
+        QCOMPARE(backend.detailUsername(), QString("vpn-user"));
+        QCOMPARE(backend.detailPasswords(), QStringList{"vpn-pass"});
+
+        // Edit item.
+        QVariantList updatedFields{
+            QVariantMap{{"key", "username"}, {"value", "vpn-admin"}},
+            QVariantMap{{"key", "url"}, {"value", "https://vpn2.example.com"}},
+        };
+        backend.editItem("VPN", "login", updatedFields, "vpn-pass-2");
+        QTRY_COMPARE(backend.detailUsername(), QString("vpn-admin"));
+        QTRY_COMPARE(backend.detailPasswords(), QStringList{"vpn-pass-2"});
+
+        // Remove item.
+        backend.removeItem("VPN");
+        QTRY_COMPARE(backend.filteredItems().size(), 2);
+    }
+
+    void processClientPassesSecretsOnlyOverStdinAndNotArgvOrEnv() {
+        QTemporaryDir dir;
+        const QString fakeBin = dir.filePath("fake-vault");
+        const QString argvLog = dir.filePath("argv.txt");
+        const QString stdinLog = dir.filePath("stdin.txt");
+        const QString envLog = dir.filePath("env.txt");
+
+        // Stub CLI that records argv, stdin, and any VAULT_PASSPHRASE env vars,
+        // and replies with a valid --json envelope.
+        const QByteArray script =
+            "#!/bin/bash\n"
+            "printf '%s\\n' \"$@\" > '" + argvLog.toUtf8() + "'\n"
+            "cat > '" + stdinLog.toUtf8() + "'\n"
+            "printf '%s|%s\\n' \"${VAULT_PASSPHRASE:-}\" \"${VAULT_PASSPHRASE_FILE:-}\" > '" + envLog.toUtf8() + "'\n"
+            "printf '{\"ok\":true,\"title\":\"My Login\",\"itemId\":\"id1\",\"itemType\":\"login\"}\\n'\n";
+        QVERIFY(writeFile(fakeBin, script));
+        QFile::setPermissions(fakeBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        qputenv("VAULT_PASSPHRASE", "ambient-must-not-leak");
+        ProcessVaultClient client(fakeBin);
+        bool called = false;
+        VaultVoidResult outcome;
+        client.addItem("personal", QByteArray("top-secret-pass"), "My Login", "login",
+                       {{"username", "alice"}, {"pin", "9988"}}, QByteArray("item-pw-xyz"),
+                       [&](VaultVoidResult r) {
+                           outcome = r;
+                           called = true;
+                       });
+        QTRY_VERIFY(called);
+        qunsetenv("VAULT_PASSPHRASE");
+
+        QVERIFY2(outcome.ok, qPrintable(outcome.error));
+
+        QFile argvFile(argvLog);
+        QVERIFY(argvFile.open(QIODevice::ReadOnly));
+        const QByteArray argvBytes = argvFile.readAll();
+        QVERIFY(argvBytes.contains("--json"));
+        QVERIFY(argvBytes.contains("--passphrase-stdin"));
+        QVERIFY(argvBytes.contains("--field-stdin"));
+        QVERIFY(argvBytes.contains("--password"));
+        QVERIFY(!argvBytes.contains("top-secret-pass"));
+        QVERIFY(!argvBytes.contains("item-pw-xyz"));
+        QVERIFY(!argvBytes.contains("9988"));
+
+        QFile envFile(envLog);
+        QVERIFY(envFile.open(QIODevice::ReadOnly));
+        QCOMPARE(envFile.readAll().trimmed(), QByteArray("|"));
+
+        QFile stdinFile(stdinLog);
+        QVERIFY(stdinFile.open(QIODevice::ReadOnly));
+        QCOMPARE(stdinFile.readAll(),
+                 QByteArray("top-secret-pass\nusername=alice\npin=9988\nitem-pw-xyz\n"));
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.radius(), 0);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(writeFile(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                             "theme_type = \"dark\"\n"
+                                                             "accent = \"#112233\"\n"
+                                                             "bg = #fafafa # paper\n"
+                                                             "foreground = '#202020'\n"
+                                                             "color1 = \"#aa0000\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.accentForeground(), QColor("white"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeAsksHyprlandAgainOnlyWhenItReloads() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(writeFile(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QTRY_COMPARE(countLines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(writeFile(hypr.filePath("response.json"), "{\"int\":10}"));
+        QTest::qWait(300);
+        QCOMPARE(countLines(hypr.filePath("calls")), 2);
+        hyprland->write("activewindow>>kitty,~\nconfigrel");
+        hyprland->flush();
+        QTest::qWait(100);
+        QCOMPARE(countLines(hypr.filePath("calls")), 2);
+        hyprland->write("oaded>>\n");
+        QTRY_COMPARE(theme.radius(), 10);
+        QCOMPARE(countLines(hypr.filePath("calls")), 3);
+    }
+
+    void themeReachesHyprlandOnceItListens() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(writeFile(hypr.filePath("response.json"), "{\"int\":4}"));
+        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(writeFile(hypr.filePath("response.json"), "{\"int\":8}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 8);
+    }
+
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        QVERIFY(writeFile(dir.path() + "/language", "pt-BR\n"));
+        QVERIFY(writeFile(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
+        QVERIFY(writeFile(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorSeesAFirstPick() {
+        QTemporaryDir dir;
+        QVERIFY(writeFile(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        Translator translator(dir.path() + "/omarchy/language", dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(writeFile(dir.path() + "/omarchy/language", "da\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        QVERIFY(writeFile(dir.path() + "/language", "ru\n"));
+        QVERIFY(writeFile(dir.path() + "/en.json",
+                          R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
+                              "%n files": {"one": "%n file", "other": "%n files"}})"));
+        QVERIFY(writeFile(dir.path() + "/ru.json",
+                          R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
+        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+    }
+
+    void englishCatalogListsEveryString() {
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sources, &problems);
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QString code = file.completeBaseName();
+            const QJsonObject catalog = readCatalog(file.filePath());
+            if (catalog.isEmpty())
+                problems << code + ": not a JSON object, or empty";
+            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
+            for (long long n = 0; n <= 1000; ++n)
+                categories << Translator::pluralCategory(code, n);
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QString where = code + ": " + it.key() + ": ";
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined()) {
+                    problems << where + "not in en.json";
+                } else if (source.isString()) {
+                    if (!it.value().isString() || it.value().toString().isEmpty())
+                        problems << where + "needs a translation";
+                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
+                        problems << where + "has other placeholders than the English";
+                } else {
+                    const QJsonObject forms = it.value().toObject();
+                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
+                    for (const QString &category : categories)
+                        if (forms.value(category).toString().isEmpty())
+                            problems << where + "needs its " + category + " form";
+                    for (auto form = forms.begin(); form != forms.end(); ++form) {
+                        const QStringList has = placeholders(form.value().toString());
+                        QStringList needed = wanted;
+                        if (form.key() != "other")
+                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
+                        if (has != needed)
+                            problems << where + form.key() + " has other placeholders than the English";
+                    }
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void windowLoadsAndAnswersTheKeyboard() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+
+        // Type passphrase and press Return to unlock.
+        auto *passField = item(window->contentItem(), "passphraseField");
+        QVERIFY(passField);
+        passField->forceActiveFocus();
+        typeText(window, "open-sesame");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_VERIFY(backend.hasDetail());
+        QCOMPARE(passField->property("text").toString(), QString());
+
+        // Password starts masked; Ctrl+R reveals it.
+        auto *pwLabel = item(window->contentItem(), "detailPasswordValue");
+        QVERIFY(pwLabel);
+        QCOMPARE(pwLabel->property("text").toString(), QString("••••••••••"));
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(pwLabel->property("text").toString(), QString("pw-alpha-1"));
+
+        // Ctrl+P copies the password with the hint MIME type.
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+        QTRY_COMPARE(clipState->text, QString("pw-alpha-1"));
+        QCOMPARE(clipState->lastMime, QString("x-kde-passwordManagerHint"));
+
+        // Type-to-search filters the list.
+        auto *searchField = item(window->contentItem(), "searchField");
+        QVERIFY(searchField);
+        searchField->forceActiveFocus();
+        typeText(window, "Recovery");
+        QTRY_COMPARE(backend.filteredItems().size(), 1);
+        QTRY_COMPARE(backend.detailTitle(), QString("Recovery Note"));
+
+        // F1 opens the shortcuts overlay; Escape closes it.
+        auto *help = window->findChild<QObject *>("help");
+        QVERIFY(help);
+        QTest::keyClick(window, Qt::Key_F1);
+        QTRY_VERIFY(help->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        // Ctrl+L locks the vault and wipes state.
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(!backend.unlocked());
+        QVERIFY(!backend.hasCachedPassphrase());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+};
+
+QTEST_MAIN(VaultTests)
+#include "vaultui_tests.moc"
