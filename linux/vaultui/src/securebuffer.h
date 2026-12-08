@@ -12,9 +12,8 @@
 
 namespace SecureBuffer {
 
-// Overwrite a byte buffer in place before releasing it so secrets do not linger
-// in freed heap memory.
-inline void wipe(QByteArray &bytes) {
+// Overwrite a byte buffer in place without releasing its storage.
+inline void overwriteInPlace(QByteArray &bytes) {
     if (!bytes.isEmpty()) {
         char *data = bytes.data();
         const size_t size = static_cast<size_t>(bytes.size());
@@ -26,13 +25,17 @@ inline void wipe(QByteArray &bytes) {
             p[i] = 0;
 #endif
     }
+}
+
+// Overwrite a byte buffer in place before releasing it so secrets do not linger
+// in freed heap memory.
+inline void wipe(QByteArray &bytes) {
+    overwriteInPlace(bytes);
     bytes.clear();
 }
 
-// Overwrite a QString's detached UTF-16 buffer in place before clearing it.
-// Qt's implicit sharing means another reference may still exist if copied
-// earlier, so callers should avoid unnecessary copies of secrets.
-inline void wipe(QString &text) {
+// Overwrite a QString's detached UTF-16 buffer in place without releasing it.
+inline void overwriteInPlace(QString &text) {
     if (!text.isEmpty()) {
         QChar *data = text.data();
         const qsizetype size = text.size();
@@ -40,6 +43,13 @@ inline void wipe(QString &text) {
         for (qsizetype i = 0; i < size; ++i)
             p[i] = 0;
     }
+}
+
+// Overwrite a QString's detached UTF-16 buffer in place before clearing it.
+// Qt's implicit sharing means another reference may still exist if copied
+// earlier, so callers should avoid unnecessary copies of secrets.
+inline void wipe(QString &text) {
+    overwriteInPlace(text);
     text.clear();
 }
 

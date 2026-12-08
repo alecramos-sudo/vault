@@ -7,9 +7,19 @@
 FakeVaultClient::FakeVaultClient(QObject *parent) : VaultClient(parent) {}
 
 void FakeVaultClient::addVault(const QString &name, const QByteArray &passphrase) {
-    if (!m_vaults.contains(name))
+    const auto it = m_vaults.find(name);
+    if (it == m_vaults.end()) {
         m_vaultOrder << name;
-    m_vaults[name].passphrase = passphrase;
+        VaultRecord rec;
+        rec.recordId = ++m_nextRecordId;
+        rec.passphrase = passphrase;
+        m_vaults.insert(name, std::move(rec));
+        return;
+    }
+    if (it->passphrase != passphrase) {
+        it->recordId = ++m_nextRecordId;
+        it->passphrase = passphrase;
+    }
 }
 
 void FakeVaultClient::removeVault(const QString &name) {
@@ -104,7 +114,8 @@ FakeVaultClient *FakeVaultClient::createDemo(QObject *parent) {
     return client;
 }
 
-bool FakeVaultClient::checkAuth(const QString &vault, const QByteArray &passphrase, QString *error) const {
+bool FakeVaultClient::checkAuth(const QString &vault, const QByteArray &passphrase, QString *resolvedVault,
+                                quint64 *recordId, QString *error) const {
     const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
     const auto it = m_vaults.constFind(target);
     if (it == m_vaults.constEnd()) {
@@ -115,6 +126,10 @@ bool FakeVaultClient::checkAuth(const QString &vault, const QByteArray &passphra
         *error = "wrong passphrase";
         return false;
     }
+    if (resolvedVault)
+        *resolvedVault = target;
+    if (recordId)
+        *recordId = it->recordId;
     return true;
 }
 
@@ -138,19 +153,26 @@ void FakeVaultClient::listVaults(std::function<void(VaultResult<QStringList>)> c
 
 void FakeVaultClient::listItems(const QString &vault, QByteArray passphrase,
                                 std::function<void(VaultResult<QList<VaultItemSummary>>)> callback) {
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
 
-    dispatch([this, vault, authed, err, cb = std::move(callback)]() {
+    dispatch([this, target, authRecordId, authed, err, cb = std::move(callback)]() {
         VaultResult<QList<VaultItemSummary>> result;
         if (!authed) {
             result.error = err;
             cb(std::move(result));
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
-        for (const VaultItemDetail &item : m_vaults.value(target).items)
+        const auto it = m_vaults.constFind(target);
+        if (it == m_vaults.constEnd() || it->recordId != authRecordId) {
+            result.error = "vault is not initialized";
+            cb(std::move(result));
+            return;
+        }
+        for (const VaultItemDetail &item : it->items)
             result.value.append({item.itemId, item.title, item.itemType});
         result.ok = true;
         cb(std::move(result));
@@ -160,20 +182,27 @@ void FakeVaultClient::listItems(const QString &vault, QByteArray passphrase,
 void FakeVaultClient::getItem(const QString &vault, QByteArray passphrase, const QString &title,
                               std::function<void(VaultResult<VaultItemDetail>)> callback) {
     ++m_getItemCallCount;
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
     const qint64 startedAtMs = VaultClock::monotonicNowMs();
 
-    dispatch([this, vault, title, authed, err, startedAtMs, cb = std::move(callback)]() {
+    dispatch([this, target, authRecordId, title, authed, err, startedAtMs, cb = std::move(callback)]() {
         VaultResult<VaultItemDetail> result;
         if (!authed) {
             result.error = err;
             cb(std::move(result));
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
-        for (const VaultItemDetail &item : m_vaults.value(target).items) {
+        const auto it = m_vaults.constFind(target);
+        if (it == m_vaults.constEnd() || it->recordId != authRecordId) {
+            result.error = "vault is not initialized";
+            cb(std::move(result));
+            return;
+        }
+        for (const VaultItemDetail &item : it->items) {
             if (item.title == title) {
                 result.ok = true;
                 result.value = item;
@@ -191,12 +220,14 @@ void FakeVaultClient::getItem(const QString &vault, QByteArray passphrase, const
 void FakeVaultClient::getTotp(const QString &vault, QByteArray passphrase, const QString &title,
                               std::function<void(VaultResult<TotpInfo>)> callback) {
     ++m_getTotpCallCount;
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
     const qint64 startedAtMs = VaultClock::monotonicNowMs();
 
-    dispatch([this, vault, title, authed, err, startedAtMs, cb = std::move(callback)]() {
+    dispatch([this, target, authRecordId, title, authed, err, startedAtMs, cb = std::move(callback)]() {
         VaultResult<TotpInfo> result;
         if (!authed) {
             result.error = err;
@@ -208,8 +239,13 @@ void FakeVaultClient::getTotp(const QString &vault, QByteArray passphrase, const
             cb(std::move(result));
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
-        for (const VaultItemDetail &item : m_vaults.value(target).items) {
+        const auto it = m_vaults.constFind(target);
+        if (it == m_vaults.constEnd() || it->recordId != authRecordId) {
+            result.error = "vault is not initialized";
+            cb(std::move(result));
+            return;
+        }
+        for (const VaultItemDetail &item : it->items) {
             if (item.title == title) {
                 if (item.otp.valid) {
                     result.ok = true;
@@ -231,15 +267,17 @@ void FakeVaultClient::getTotp(const QString &vault, QByteArray passphrase, const
 void FakeVaultClient::addItem(const QString &vault, QByteArray passphrase, const QString &title,
                               const QString &itemType, const QList<QPair<QString, QString>> &fields,
                               QByteArray password, std::function<void(VaultVoidResult)> callback) {
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
 
     QString passwordText = QString::fromUtf8(password);
     SecureBuffer::wipe(password);
 
-    dispatch([this, vault, title, itemType, fields, passwordText = std::move(passwordText), authed, err,
-              cb = std::move(callback)]() mutable {
+    dispatch([this, target, authRecordId, title, itemType, fields, passwordText = std::move(passwordText),
+              authed, err, cb = std::move(callback)]() mutable {
         if (!authed) {
             SecureBuffer::wipe(passwordText);
             cb({false, err});
@@ -250,7 +288,12 @@ void FakeVaultClient::addItem(const QString &vault, QByteArray passphrase, const
             cb({false, m_addError});
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
+        const auto it = m_vaults.find(target);
+        if (it == m_vaults.end() || it->recordId != authRecordId) {
+            SecureBuffer::wipe(passwordText);
+            cb({false, "vault is not initialized"});
+            return;
+        }
         VaultItemDetail item;
         item.itemId = QString("item-%1").arg(m_nextId++);
         item.title = title;
@@ -264,7 +307,7 @@ void FakeVaultClient::addItem(const QString &vault, QByteArray passphrase, const
             item.otp = {true, "654321", 30, 30, 6, "SHA1"};
         SecureBuffer::wipe(passwordText);
 
-        m_vaults[target].items.append(std::move(item));
+        it->items.append(std::move(item));
         cb({true, {}});
     });
 }
@@ -272,11 +315,13 @@ void FakeVaultClient::addItem(const QString &vault, QByteArray passphrase, const
 void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, const QString &title,
                                const QString &itemType, const QList<QPair<QString, QString>> &fields,
                                std::function<void(VaultVoidResult)> callback) {
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
 
-    dispatch([this, vault, title, itemType, fields, authed, err, cb = std::move(callback)]() {
+    dispatch([this, target, authRecordId, title, itemType, fields, authed, err, cb = std::move(callback)]() {
         if (!authed) {
             cb({false, err});
             return;
@@ -285,8 +330,12 @@ void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, cons
             cb({false, m_editError});
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
-        for (VaultItemDetail &item : m_vaults[target].items) {
+        const auto it = m_vaults.find(target);
+        if (it == m_vaults.end() || it->recordId != authRecordId) {
+            cb({false, "vault is not initialized"});
+            return;
+        }
+        for (VaultItemDetail &item : it->items) {
             if (item.title == title) {
                 if (!itemType.isEmpty())
                     item.itemType = itemType;
@@ -315,17 +364,23 @@ void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, cons
 
 void FakeVaultClient::removeItem(const QString &vault, QByteArray passphrase, const QString &title,
                                  std::function<void(VaultVoidResult)> callback) {
+    QString target;
+    quint64 authRecordId = 0;
     QString err;
-    const bool authed = checkAuth(vault, passphrase, &err);
+    const bool authed = checkAuth(vault, passphrase, &target, &authRecordId, &err);
     SecureBuffer::wipe(passphrase);
 
-    dispatch([this, vault, title, authed, err, cb = std::move(callback)]() {
+    dispatch([this, target, authRecordId, title, authed, err, cb = std::move(callback)]() {
         if (!authed) {
             cb({false, err});
             return;
         }
-        const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
-        auto &items = m_vaults[target].items;
+        const auto it = m_vaults.find(target);
+        if (it == m_vaults.end() || it->recordId != authRecordId) {
+            cb({false, "vault is not initialized"});
+            return;
+        }
+        auto &items = it->items;
         for (qsizetype i = 0; i < items.size(); ++i) {
             if (items[i].title == title) {
                 items.removeAt(i);

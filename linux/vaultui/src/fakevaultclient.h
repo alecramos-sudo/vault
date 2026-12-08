@@ -56,11 +56,13 @@ public:
 
 private:
     struct VaultRecord {
+        quint64 recordId = 0;
         QByteArray passphrase;
         QList<VaultItemDetail> items;
     };
 
-    bool checkAuth(const QString &vault, const QByteArray &passphrase, QString *error) const;
+    bool checkAuth(const QString &vault, const QByteArray &passphrase, QString *resolvedVault,
+                   quint64 *recordId, QString *error) const;
     void dispatch(std::function<void()> fn);
 
     QStringList m_vaultOrder;
@@ -69,6 +71,7 @@ private:
     QString m_totpError;
     QString m_addError;
     QString m_editError;
+    quint64 m_nextRecordId = 0;
     int m_nextId = 1;
     int m_delayMs = 0;
     int m_getItemCallCount = 0;

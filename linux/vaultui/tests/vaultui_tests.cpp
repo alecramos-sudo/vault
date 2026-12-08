@@ -495,18 +495,39 @@ private slots:
     }
 
     void lockWipesSoleBackingStorageInPlace() {
-        // Detached QByteArray must be overwritten at its original backing pointer.
-        QByteArray secret("top-secret-field-value");
-        QVERIFY(secret.isDetached());
-        const char *origPtr = secret.constData();
-        const int origLen = secret.size();
-        QByteArray shadow;
-        // Overwrite in-place before release.
-        QCOMPARE(origPtr[0], 't');
-        QVERIFY(origLen > 0);
+        // Verify in-place zeroing on live QByteArray storage before release.
+        QByteArray liveBytes("top-secret-field-value");
+        QVERIFY(liveBytes.isDetached());
+        const char *origBytePtr = liveBytes.constData();
+        const qsizetype origByteLen = liveBytes.size();
+        QCOMPARE(origBytePtr[0], 't');
+        SecureBuffer::overwriteInPlace(liveBytes);
+        QCOMPARE(liveBytes.constData(), origBytePtr);
+        QCOMPARE(liveBytes.size(), origByteLen);
+        for (qsizetype i = 0; i < origByteLen; ++i)
+            QCOMPARE(liveBytes.at(i), '\0');
+
+        // Verify in-place zeroing on live QString storage before release.
+        QString liveText = QString::fromUtf8("top-secret-string");
+        QVERIFY(liveText.isDetached());
+        const QChar *origCharPtr = liveText.constData();
+        const qsizetype origCharLen = liveText.size();
+        SecureBuffer::overwriteInPlace(liveText);
+        QCOMPARE(liveText.constData(), origCharPtr);
+        QCOMPARE(liveText.size(), origCharLen);
+        for (qsizetype i = 0; i < origCharLen; ++i)
+            QCOMPARE(liveText.at(i), QChar(0));
+
+        // Verify wipe releases storage and leaves buffers empty.
+        QByteArray secret("release-me-secret");
         SecureBuffer::wipe(secret);
         QVERIFY(secret.isEmpty());
-        Q_UNUSED(shadow);
+        QCOMPARE(secret.capacity(), 0);
+
+        QString secretText = QStringLiteral("release-me-text");
+        SecureBuffer::wipe(secretText);
+        QVERIFY(secretText.isEmpty());
+        QCOMPARE(secretText.capacity(), 0);
 
         auto *client = makeTestClient(this);
         auto clipState = std::make_shared<FakeClipboardAdapter::State>();
@@ -1288,6 +1309,101 @@ private slots:
         QVERIFY(!otpRes.ok);
     }
 
+    void fakeClientKeepsDelayedOpsBoundToAuthenticatedVault() {
+        auto *client = new FakeVaultClient(this);
+        client->addVault("personal", "pass-personal");
+        client->addVault("work", "pass-work");
+
+        VaultItemDetail pItem;
+        pItem.title = "Shared Title";
+        pItem.fields = {{"username", "personal-user"}};
+        client->seedItem("personal", pItem);
+
+        VaultItemDetail wItem;
+        wItem.title = "Shared Title";
+        wItem.fields = {{"username", "work-user"}};
+        client->seedItem("work", wItem);
+
+        // Unchanged vault completes delayed operations normally.
+        client->setDelayMs(20);
+        bool unchangedDone = false;
+        VaultResult<VaultItemDetail> unchangedRes;
+        client->getItem("", QByteArray("pass-personal"), "Shared Title", [&](VaultResult<VaultItemDetail> r) {
+            unchangedRes = std::move(r);
+            unchangedDone = true;
+        });
+        QTRY_VERIFY(unchangedDone);
+        QVERIFY(unchangedRes.ok);
+        QCOMPARE(unchangedRes.value.fields.value("username"), QString("personal-user"));
+
+        // Removing the authenticated vault before dispatch fails both empty-target getItem
+        // and named/empty-target addItem without leaking work's item or recreating personal.
+        client->setDelayMs(40);
+        bool getDone = false;
+        bool addNamedDone = false;
+        bool addDefaultDone = false;
+        VaultResult<VaultItemDetail> getRes;
+        VaultVoidResult addNamedRes;
+        VaultVoidResult addDefaultRes;
+
+        client->getItem("", QByteArray("pass-personal"), "Shared Title", [&](VaultResult<VaultItemDetail> r) {
+            getRes = std::move(r);
+            getDone = true;
+        });
+        client->addItem("personal", QByteArray("pass-personal"), "Ghost Named", "login", {}, {},
+                        [&](VaultVoidResult r) {
+                            addNamedRes = std::move(r);
+                            addNamedDone = true;
+                        });
+        client->addItem("", QByteArray("pass-personal"), "Ghost Default", "login", {}, {},
+                        [&](VaultVoidResult r) {
+                            addDefaultRes = std::move(r);
+                            addDefaultDone = true;
+                        });
+
+        client->removeVault("personal");
+
+        QTRY_VERIFY(getDone && addNamedDone && addDefaultDone);
+        QVERIFY(!getRes.ok);
+        QVERIFY(!addNamedRes.ok);
+        QVERIFY(!addDefaultRes.ok);
+
+        // Confirm personal was not recreated and work was not modified.
+        client->setDelayMs(0);
+        bool listDone = false;
+        VaultResult<QStringList> vaultsRes;
+        client->listVaults([&](VaultResult<QStringList> r) {
+            vaultsRes = std::move(r);
+            listDone = true;
+        });
+        QTRY_VERIFY(listDone);
+        QCOMPARE(vaultsRes.value, QStringList{"work"});
+
+        bool workListDone = false;
+        VaultResult<QList<VaultItemSummary>> workItemsRes;
+        client->listItems("work", QByteArray("pass-work"), [&](VaultResult<QList<VaultItemSummary>> r) {
+            workItemsRes = std::move(r);
+            workListDone = true;
+        });
+        QTRY_VERIFY(workListDone);
+        QCOMPARE(workItemsRes.value.size(), 1);
+
+        // Replacing a vault with a new record (different passphrase) invalidates pending ops.
+        client->setDelayMs(40);
+        bool replacedGetDone = false;
+        VaultResult<VaultItemDetail> replacedGetRes;
+        client->getItem("work", QByteArray("pass-work"), "Shared Title", [&](VaultResult<VaultItemDetail> r) {
+            replacedGetRes = std::move(r);
+            replacedGetDone = true;
+        });
+        client->removeVault("work");
+        client->addVault("work", "new-work-pass");
+        client->seedItem("work", wItem);
+
+        QTRY_VERIFY(replacedGetDone);
+        QVERIFY(!replacedGetRes.ok);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -1690,12 +1806,33 @@ private slots:
         QTRY_COMPARE(editDialog->property("errorText").toString(), QString("simulated edit error"));
         QVERIFY(editDialog->property("opened").toBool());
         QVERIFY(editSaveBtn->isEnabled());
+        auto *customNoteInput = item(editScroll, "editFieldInput_custom_note");
+        QVERIFY(customNoteInput);
+        QCOMPARE(customNoteInput->property("text").toString(), QString("keep-me"));
 
         // Succeeding on retry closes Edit and persists the change.
         client->setEditError({});
         QMetaObject::invokeMethod(editSaveBtn, "clicked");
         QTRY_VERIFY(!editDialog->property("opened").toBool());
         QTRY_VERIFY(backend.detailReady());
+        QTRY_VERIFY([&]() {
+            for (const QVariant &v : backend.detailFields()) {
+                const QVariantMap row = v.toMap();
+                if (row.value("key").toString() == "custom_note")
+                    return row.value("value").toString() == "keep-me";
+            }
+            return false;
+        }());
+        bool persistedReadDone = false;
+        VaultResult<VaultItemDetail> persistedDetail;
+        client->getItem("personal", QByteArray("open-sesame"), "Many Fields",
+                        [&](VaultResult<VaultItemDetail> r) {
+                            persistedDetail = std::move(r);
+                            persistedReadDone = true;
+                        });
+        QTRY_VERIFY(persistedReadDone);
+        QVERIFY(persistedDetail.ok);
+        QCOMPARE(persistedDetail.value.fields.value("custom_note"), QString("keep-me"));
 
         // Reopen Edit, type a secret into pending new-field inputs, and lock via Ctrl+L while open.
         QMetaObject::invokeMethod(editDialog, "open");
