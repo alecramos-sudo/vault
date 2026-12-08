@@ -44,18 +44,18 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir linux/vaultui/build --output-on-failu
 
 ## Keyboard shortcuts
 
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+L` | Lock vault |
-| `Ctrl+N` | New item |
-| `Ctrl+E` | Edit selected item |
-| `Ctrl+F` | Focus search |
-| `Ctrl+R` | Reveal or hide password |
-| `Ctrl+U` | Copy username |
-| `Ctrl+P` | Copy password |
-| `Ctrl+T` | Copy one-time code |
-| `Ctrl+Backspace` | Remove selected item |
-| `Up` / `Down` | Select previous or next item |
-| `Escape` | Clear search or close dialog |
-| `F1` / `Ctrl+?` | Show or hide shortcuts |
-| `Ctrl+Q` | Quit |
+| Shortcut         | Action                       |
+| ---------------- | ---------------------------- |
+| `Ctrl+L`         | Lock vault                   |
+| `Ctrl+N`         | New item                     |
+| `Ctrl+E`         | Edit selected item           |
+| `Ctrl+F`         | Focus search                 |
+| `Ctrl+R`         | Reveal or hide password      |
+| `Ctrl+U`         | Copy username                |
+| `Ctrl+P`         | Copy password                |
+| `Ctrl+T`         | Copy one-time code           |
+| `Ctrl+Backspace` | Remove selected item         |
+| `Up` / `Down`    | Select previous or next item |
+| `Escape`         | Clear search or close dialog |
+| `F1` / `Ctrl+?`  | Show or hide shortcuts       |
+| `Ctrl+Q`         | Quit                         |
