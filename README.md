@@ -72,11 +72,13 @@ default `login`; set with `add`/`edit --type`). A `totp` field holding a
 **base32 secret** or an **`otpauth://totp/...` URI** is recognized as a
 one-time-password source:
 
-- `vault totp <title>` prints the current RFC 6238 code to **stdout** (pipeable,
-  e.g. `vault totp gh | pbcopy`) with the countdown on stderr; `--name <field>`
-  selects a different field.
-- `vault get <title>` also shows the live code inline (`otp: 123456 (expires in
-17s)`) next to the item's fields.
+- `vault totp (<title> | --id <itemId>)` prints the current RFC 6238 code to
+  **stdout** (pipeable, e.g. `vault totp gh | pbcopy`) with the countdown on
+  stderr; `--name <field>` selects a different field. With `--json`, the payload
+  includes both `expiresIn` (remaining seconds) and `expiresAt` (absolute expiry
+  in Unix-epoch milliseconds).
+- `vault get (<title> | --id <itemId>)` also shows the live code inline
+  (`otp: 123456 (expires in 17s)`) next to the item's fields.
 
 Generation is HMAC (swift-crypto) plus a small base32 decoder:
 SHA1/SHA256/SHA512 and custom digits/period via the otpauth URI, KAT-checked
@@ -334,9 +336,14 @@ Two global flags give a stable, scriptable contract — the foundation a native 
 (e.g. a macOS app) or automation builds on, without screen-scraping:
 
 - `--json` — every command emits exactly one JSON object on stdout:
-  `{"ok":true, ...}` on success (e.g. `get` → `{ok,title,itemId,itemType,fields,passwords[,otp]}`),
+  `{"ok":true, ...}` on success (e.g. `get` → `{ok,title,itemId,itemType,fields,passwords[,otp]}`,
+  `totp` → `{ok,title,code,expiresIn,expiresAt,period,digits,algorithm}`),
   or `{"ok":false,"error":"..."}` on failure (with a non-zero exit). Human text
   output is unchanged when the flag is absent.
+- `--id <itemId>` — `get`, `edit`, `rm` and `totp` accept `--id <itemId>` (using
+  the stable `itemId` from `list --json`) in place of `<title>`. `<title>` and
+  `--id` are mutually exclusive; unknown or deleted IDs fail without modifying
+  the vault.
 - `--passphrase-stdin` — read each passphrase as one newline-terminated line from
   stdin instead of a TTY prompt. These secrets (the passphrase and item
   passwords) cross the process boundary over **stdin only** — never argv
@@ -366,6 +373,7 @@ Secrets are never taken on argv: every secret-bearing flag is a `*-file` path or
 | -------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | Global         | `--vault <name>`, `--db <path>`, `--json`, `--passphrase-stdin`                                     | `VAULT_PASSPHRASE`, `VAULT_HOME` (else `XDG_CONFIG_HOME/vault`, else the OS config dir)                |
 | Items          | `add`/`edit --field k=v`, `--field-stdin <name>` (value from stdin), `--type`, `--password`         |                                                                                                        |
+| Item selection | `get`/`edit`/`rm`/`totp --id <itemId>` (mutually exclusive with `<title>`)                          |                                                                                                        |
 | Tokens         | `device-add`/`device-confirm`/`share`/`join --token <t>` or `--token-file <f>`                      |                                                                                                        |
 | Relay sync     | `sync --relay <url> --relay-token-file <f> --access-id <id> --access-secret-file <f>`               | `VAULT_RELAY_TOKEN`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`                                  |
 | Tailnet        | `serve [--host] [--port] [--peer-token-file]`; `sync --tailnet[-only] [--peer <name\|ip>] [--port]` | `VAULT_TAILNET`, `VAULT_PEER_TOKEN`, `VAULT_PEER_ALLOW` (comma list), `VAULT_PEER_PORT` (default 8732) |

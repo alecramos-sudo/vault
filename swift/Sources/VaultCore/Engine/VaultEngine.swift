@@ -399,6 +399,10 @@ public actor VaultEngine {
 	// MARK: - items
 
 	func findByTitle(_ title: String) -> ItemView? { state.list().first { $0.fields["title"] == title } }
+	func findById(_ itemId: String) -> ItemView? {
+		guard let item = state.materialize(itemId), !item.deleted else { return nil }
+		return item
+	}
 
 	// `{ title, ...fields, __type__ }` with JS object semantics: later duplicates
 	// overwrite the value but keep the first key's position.
@@ -418,11 +422,22 @@ public actor VaultEngine {
 		return itemId
 	}
 
-	public func editItem(title: String, fields: ItemFields, itemType: ItemType? = nil) throws {
-		guard let item = findByTitle(title) else { throw VaultError.noSuchItem(title) }
+	private func applyEdit(itemId: String, fields: ItemFields, itemType: ItemType? = nil) throws {
 		let merged = Self.ordered(itemType.map { fields + [(CRDTFields.itemType, $0.rawValue)] } ?? fields)
 		try emitOps(
-			try ItemOps.build(itemId: item.itemId, fields: merged, nextHlc: nextHlc, livePasswordHlcs: state.livePasswordHlcs(item.itemId)))
+			try ItemOps.build(itemId: itemId, fields: merged, nextHlc: nextHlc, livePasswordHlcs: state.livePasswordHlcs(itemId)))
+	}
+
+	public func editItem(title: String, fields: ItemFields, itemType: ItemType? = nil) throws {
+		guard let item = findByTitle(title) else { throw VaultError.noSuchItem(title) }
+		try applyEdit(itemId: item.itemId, fields: fields, itemType: itemType)
+	}
+
+	@discardableResult
+	public func editItem(id itemId: String, fields: ItemFields, itemType: ItemType? = nil) throws -> ItemView {
+		guard let item = findById(itemId) else { throw VaultError.notFound("no item with id \"\(itemId)\"") }
+		try applyEdit(itemId: item.itemId, fields: fields, itemType: itemType)
+		return findById(itemId) ?? item
 	}
 
 	public func removeItem(title: String) throws {
@@ -430,7 +445,15 @@ public actor VaultEngine {
 		try emitOps([ItemOps.delete(itemId: item.itemId, hlc: try nextHlc())])
 	}
 
+	@discardableResult
+	public func removeItem(id itemId: String) throws -> ItemView {
+		guard let item = findById(itemId) else { throw VaultError.notFound("no item with id \"\(itemId)\"") }
+		try emitOps([ItemOps.delete(itemId: item.itemId, hlc: try nextHlc())])
+		return item
+	}
+
 	public func item(title: String) -> ItemView? { findByTitle(title) }
+	public func item(id itemId: String) -> ItemView? { findById(itemId) }
 	public func listItems() -> [ItemView] { state.list() }
 
 	// MARK: - rotation / revocation

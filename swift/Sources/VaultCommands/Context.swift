@@ -1,4 +1,5 @@
 import Foundation
+import VaultCore
 
 // Where a command reads secrets/environment from and writes results to. The
 // executable uses the process-wide context (real stdin/stdout/env); an embedding
@@ -16,13 +17,19 @@ public final class CommandContext: @unchecked Sendable {
 	let environment: [String: String]
 	let out: @Sendable (String) -> Void
 	let err: @Sendable (String) -> Void
+	let nowMillis: @Sendable () -> Int64
 	// The process context talks to a real terminal; embedded contexts never do.
 	let isProcess: Bool
 
-	init(environment: [String: String], isProcess: Bool, secrets: [String]?, out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void) {
+	init(
+		environment: [String: String], isProcess: Bool, secrets: [String]?,
+		nowMillis: @escaping @Sendable () -> Int64 = { HLCCodec.nowMillis() },
+		out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void
+	) {
 		self.environment = environment
 		self.isProcess = isProcess
 		self._queue = secrets
+		self.nowMillis = nowMillis
 		self.out = out
 		self.err = err
 	}

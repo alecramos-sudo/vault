@@ -15,7 +15,7 @@ struct ParsedArgs {
 
 private let booleanFlags: Set<String> = ["json", "passphrase-stdin", "password", "keychain", "allow-missing", "mask", "tailnet", "tailnet-only", "connect"]
 private let valueFlags: Set<String> = [
-	"db", "vault", "field", "type", "field-stdin", "name", "device", "user", "token", "token-file", "relay",
+	"db", "vault", "field", "type", "field-stdin", "name", "id", "device", "user", "token", "token-file", "relay",
 	"relay-token-file", "access-id", "access-secret-file", "role", "org-key-file", "env", "with-key", "port",
 	"peer-token-file", "peer", "config", "host", "passphrase-file",
 ]
