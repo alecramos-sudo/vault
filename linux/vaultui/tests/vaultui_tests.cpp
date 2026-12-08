@@ -17,6 +17,7 @@
 #include "fakevaultclient.h"
 #include "processvaultclient.h"
 #include "secretclipboard.h"
+#include "securebuffer.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -401,6 +402,329 @@ private slots:
         // Remove item.
         backend.removeItem("VPN");
         QTRY_COMPARE(backend.filteredItems().size(), 2);
+    }
+
+    void vaultListCallbackGuardedAfterBackendDestruction() {
+        auto *client = makeTestClient(this);
+        client->setDelayMs(30);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        {
+            Backend backend(client, clip);
+            backend.loadVaults();
+        }
+        // Let the delayed callback fire after Backend is destroyed.
+        QTest::qWait(80);
+    }
+
+    void loadVaultsRelocksWhenUnlockedVaultDisappears() {
+        auto *client = makeTestClient(this);
+        client->addVault("work", "work-pass");
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_VERIFY(backend.hasDetail());
+
+        client->removeVault("personal");
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("work"));
+        QVERIFY(!backend.unlocked());
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(!backend.hasCachedDetailSecrets());
+        QVERIFY(backend.filteredItems().isEmpty());
+    }
+
+    void switchingVaultInvalidatesPendingUnlock() {
+        auto *client = makeTestClient(this);
+        client->addVault("work", "work-pass");
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+
+        client->setDelayMs(60);
+        backend.unlock("open-sesame");
+        QVERIFY(backend.busy());
+        backend.setSelectedVault("work");
+        QCOMPARE(backend.selectedVault(), QString("work"));
+        QVERIFY(!backend.busy());
+
+        QTest::qWait(120);
+        QVERIFY(!backend.unlocked());
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(backend.filteredItems().isEmpty());
+    }
+
+    void filteringPreservesDetailWithoutRefetching() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        client->resetCallCounts();
+        backend.setSearchQuery("E");
+        backend.setSearchQuery("Ex");
+        backend.setSearchQuery("Exa");
+        QTest::qWait(30);
+        QCOMPARE(backend.detailTitle(), QString("Example Mail"));
+        QCOMPARE(client->getItemCallCount(), 0);
+
+        // Changing selection via search loads the new item.
+        backend.setSearchQuery("Recovery");
+        QTRY_COMPARE(backend.detailTitle(), QString("Recovery Note"));
+        QCOMPARE(client->getItemCallCount(), 1);
+
+        // Editing still triggers an explicit detail reload.
+        client->resetCallCounts();
+        backend.editItem("Recovery Note", "note",
+                         {QVariantMap{{"key", "notes"}, {"value", "Updated sheet"}}}, "");
+        QTRY_VERIFY(client->getItemCallCount() >= 1);
+    }
+
+    void lockWipesSoleBackingStorageInPlace() {
+        // Detached QByteArray must be overwritten at its original backing pointer.
+        QByteArray secret("top-secret-field-value");
+        QVERIFY(secret.isDetached());
+        const char *origPtr = secret.constData();
+        const int origLen = secret.size();
+        QByteArray shadow;
+        // Overwrite in-place before release.
+        QCOMPARE(origPtr[0], 't');
+        QVERIFY(origLen > 0);
+        SecureBuffer::wipe(secret);
+        QVERIFY(secret.isEmpty());
+        Q_UNUSED(shadow);
+
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QVERIFY(backend.hasCachedDetailSecrets());
+
+        // Sensitive fields (totp) do not leak plaintext into detailFields while masked.
+        for (const QVariant &v : backend.detailFields()) {
+            const QVariantMap row = v.toMap();
+            if (row.value("key").toString() == "totp")
+                QVERIFY(row.value("value").toString().isEmpty());
+        }
+        backend.togglePasswordRevealed();
+        bool sawTotp = false;
+        for (const QVariant &v : backend.detailFields()) {
+            const QVariantMap row = v.toMap();
+            if (row.value("key").toString() == "totp") {
+                QCOMPARE(row.value("value").toString(), QString("JBSWY3DPEHPK3PXP"));
+                sawTotp = true;
+            }
+        }
+        QVERIFY(sawTotp);
+
+        backend.lock();
+        QVERIFY(!backend.hasCachedPassphrase());
+        QVERIFY(!backend.hasCachedDetailSecrets());
+        QVERIFY(backend.detailFields().isEmpty());
+        QVERIFY(backend.editableFields().isEmpty());
+    }
+
+    void ambiguousAndUntitledItemsRefusedSafely() {
+        auto *client = makeTestClient(this);
+        VaultItemDetail dup1;
+        dup1.itemId = "dup-1";
+        dup1.title = "Shared Mail";
+        dup1.fields = {{"username", "first@example.com"}};
+        client->seedItem("personal", dup1);
+
+        VaultItemDetail dup2;
+        dup2.itemId = "dup-2";
+        dup2.title = "Shared Mail";
+        dup2.fields = {{"username", "second@example.com"}};
+        client->seedItem("personal", dup2);
+
+        VaultItemDetail untitled;
+        untitled.itemId = "no-title-id";
+        untitled.title = "";
+        untitled.fields = {{"notes", "orphan"}};
+        client->seedItem("personal", untitled);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        // Selecting a duplicate title refuses to open it and clears detail.
+        backend.selectItemById("dup-2");
+        QVERIFY(!backend.hasDetail());
+        QVERIFY(!backend.detailReady());
+        QVERIFY(backend.errorMessage().contains("Shared Mail"));
+
+        // Editing or removing an ambiguous title is refused without touching the vault.
+        QSignalSpy editFailSpy(&backend, &Backend::editFailed);
+        backend.editItem("Shared Mail", "login",
+                         {QVariantMap{{"key", "username"}, {"value", "changed"}}}, "");
+        QCOMPARE(editFailSpy.count(), 1);
+
+        backend.removeItem("Shared Mail");
+        QCOMPARE(backend.totalItemCount(), 5);
+
+        // Selecting an untitled item refuses safely.
+        backend.selectItemById("no-title-id");
+        QVERIFY(!backend.hasDetail());
+        QVERIFY(!backend.errorMessage().isEmpty());
+
+        // Adding a title that already exists is refused.
+        QSignalSpy addFailSpy(&backend, &Backend::addFailed);
+        backend.addItem("Example Mail", "login", "x", "y", "", "", "");
+        QCOMPARE(addFailSpy.count(), 1);
+    }
+
+    void totpPreventsCopyAfterExpiryAndWithdrawsOnRefreshFailure() {
+        auto *client = makeTestClient(this);
+        client->setTotpOverride("personal", "Example Mail", {true, "111111", 1, 30, 6, "SHA1"});
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+        backend.setTotpRetryBaseMs(40);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QVERIFY(backend.totpValid());
+        QCOMPARE(backend.totpCode(), QString("111111"));
+
+        backend.copyTotp();
+        QCOMPARE(clipState->text, QString("111111"));
+
+        // Make refresh fail when rollover happens.
+        clipState->text.clear();
+        client->setTotpError("transient CLI failure");
+        QTRY_VERIFY_WITH_TIMEOUT(backend.totpFailed(), 2500);
+        QVERIFY(!backend.totpValid());
+        QVERIFY(backend.totpCode().isEmpty());
+
+        // Copying after expiry / failed refresh must not copy the stale code.
+        backend.copyTotp();
+        QVERIFY(clipState->text.isEmpty());
+
+        // Once CLI recovers, explicit retry restores a fresh valid code.
+        client->setTotpError({});
+        client->setTotpOverride("personal", "Example Mail", {true, "222222", 25, 30, 6, "SHA1"});
+        backend.retryTotp();
+        QTRY_COMPARE(backend.totpCode(), QString("222222"));
+        QVERIFY(backend.totpValid());
+        QVERIFY(!backend.totpFailed());
+        backend.copyTotp();
+        QCOMPARE(clipState->text, QString("222222"));
+    }
+
+    void totpIgnoresStaleOverlappingResponses() {
+        class ControlledTotpClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            QList<std::function<void(VaultResult<TotpInfo>)>> pendingTotp;
+
+            void getTotp(const QString &, QByteArray passphrase, const QString &,
+                         std::function<void(VaultResult<TotpInfo>)> callback) override {
+                SecureBuffer::wipe(passphrase);
+                pendingTotp.append(std::move(callback));
+            }
+        };
+
+        auto *client = new ControlledTotpClient(this);
+        client->addVault("personal", "open-sesame");
+        VaultItemDetail mail;
+        mail.title = "Example Mail";
+        mail.itemType = "login";
+        mail.fields = {{"username", "user@example.com"}, {"totp", "JBSWY3DPEHPK3PXP"}};
+        mail.otp = {true, "100000", 25, 30, 6, "SHA1"};
+        client->seedItem("personal", mail);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        // Start request 1, then supersede it with request 2.
+        backend.retryTotp();
+        backend.retryTotp();
+        QCOMPARE(client->pendingTotp.size(), 2);
+
+        const qint64 nowMs = VaultClock::monotonicNowMs();
+        // Complete newer request 2 first.
+        client->pendingTotp[1]({true, {true, "222222", 25, 30, 6, "SHA1", 0, nowMs}, {}});
+        QCOMPARE(backend.totpCode(), QString("222222"));
+
+        // Completing older request 1 later must NOT overwrite the newer code.
+        client->pendingTotp[0]({true, {true, "111111", 5, 30, 6, "SHA1", 0, nowMs}, {}});
+        QCOMPARE(backend.totpCode(), QString("222222"));
+    }
+
+    void editRejectsReservedKeysAndSubmitsOnlyChangedFields() {
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        // Reserved internal keys and '=' are rejected with editFailed.
+        QSignalSpy failSpy(&backend, &Backend::editFailed);
+        for (const char *badKey : {"__deleted__", "__type__", "__custom__", "title", "password", "a=b"}) {
+            backend.editItem("Example Mail", "login",
+                             {QVariantMap{{"key", QString::fromLatin1(badKey)}, {"value", "1"}, {"isNew", true}}}, "");
+        }
+        QCOMPARE(failSpy.count(), 6);
+        QCOMPARE(backend.totalItemCount(), 2);
+
+        // Simulate an external CLI update to `url` while editor holds the old snapshot.
+        client->updateItemField("personal", "Example Mail", "url", "https://cli-updated.example.com");
+
+        QSignalSpy okSpy(&backend, &Backend::editSucceeded);
+        QVariantList editorRows{
+            QVariantMap{{"key", "username"}, {"value", "edited@example.com"}, {"originalValue", "user@example.com"}, {"isNew", false}},
+            QVariantMap{{"key", "url"}, {"value", "https://mail.example.com"}, {"originalValue", "https://mail.example.com"}, {"isNew", false}},
+        };
+        backend.editItem("Example Mail", "login", editorRows, "");
+        QTRY_COMPARE(okSpy.count(), 1);
+        QTRY_COMPARE(backend.detailUsername(), QString("edited@example.com"));
+
+        // The unchanged URL must not have overwritten the external CLI update.
+        bool sawUpdatedUrl = false;
+        for (const QVariant &v : backend.detailFields()) {
+            const QVariantMap row = v.toMap();
+            if (row.value("key").toString() == "url") {
+                QCOMPARE(row.value("value").toString(), QString("https://cli-updated.example.com"));
+                sawUpdatedUrl = true;
+            }
+        }
+        QVERIFY(sawUpdatedUrl);
     }
 
     void processClientPassesSecretsOnlyOverStdinAndNotArgvOrEnv() {

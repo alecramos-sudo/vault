@@ -28,9 +28,11 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList filteredItems READ filteredItems NOTIFY itemsChanged)
     Q_PROPERTY(int totalItemCount READ totalItemCount NOTIFY itemsChanged)
     Q_PROPERTY(QString selectedTitle READ selectedTitle NOTIFY selectedTitleChanged)
+    Q_PROPERTY(QString selectedItemId READ selectedItemId NOTIFY selectedTitleChanged)
 
     Q_PROPERTY(bool detailLoading READ detailLoading NOTIFY detailChanged)
     Q_PROPERTY(bool hasDetail READ hasDetail NOTIFY detailChanged)
+    Q_PROPERTY(bool detailReady READ detailReady NOTIFY detailChanged)
     Q_PROPERTY(QString detailTitle READ detailTitle NOTIFY detailChanged)
     Q_PROPERTY(QString detailItemId READ detailItemId NOTIFY detailChanged)
     Q_PROPERTY(QString detailItemType READ detailItemType NOTIFY detailChanged)
@@ -40,6 +42,8 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList detailPasswords READ detailPasswords NOTIFY detailChanged)
     Q_PROPERTY(bool passwordRevealed READ passwordRevealed NOTIFY passwordRevealedChanged)
     Q_PROPERTY(bool hasTotp READ hasTotp NOTIFY totpChanged)
+    Q_PROPERTY(bool totpValid READ totpValid NOTIFY totpChanged)
+    Q_PROPERTY(bool totpFailed READ totpFailed NOTIFY totpChanged)
     Q_PROPERTY(QString totpCode READ totpCode NOTIFY totpChanged)
     Q_PROPERTY(int totpRemaining READ totpRemaining NOTIFY totpChanged)
     Q_PROPERTY(int totpPeriod READ totpPeriod NOTIFY totpChanged)
@@ -47,6 +51,8 @@ class Backend : public QObject {
 
 public:
     static constexpr int kDefaultIdleTimeoutMs = 5 * 60 * 1000;
+    static constexpr int kDefaultTotpRetryBaseMs = 2000;
+    static constexpr int kMaxTotpRetries = 3;
 
     explicit Backend(VaultClient *client = nullptr, SecretClipboard *clipboard = nullptr,
                      QObject *parent = nullptr);
@@ -64,26 +70,32 @@ public:
     QVariantList filteredItems() const { return m_filteredItems; }
     int totalItemCount() const { return static_cast<int>(m_items.size()); }
     QString selectedTitle() const { return m_selectedTitle; }
+    QString selectedItemId() const { return m_selectedItemId; }
 
     bool detailLoading() const { return m_detailLoading; }
     bool hasDetail() const { return m_hasDetail; }
+    bool detailReady() const;
     QString detailTitle() const { return m_detailTitle; }
     QString detailItemId() const { return m_detailItemId; }
     QString detailItemType() const { return m_detailItemType; }
-    QString detailUsername() const { return m_detailUsername; }
-    QVariantList detailFields() const { return m_detailFields; }
-    QVariantList editableFields() const { return m_editableFields; }
-    QStringList detailPasswords() const { return m_detailPasswords; }
+    QString detailUsername() const;
+    QVariantList detailFields() const;
+    QVariantList editableFields() const;
+    QStringList detailPasswords() const;
     bool passwordRevealed() const { return m_passwordRevealed; }
     bool hasTotp() const { return m_hasTotp; }
-    QString totpCode() const { return m_totpCode; }
-    int totpRemaining() const { return m_totpRemaining; }
+    bool totpValid() const;
+    bool totpFailed() const { return m_totpFailed; }
+    QString totpCode() const;
+    int totpRemaining() const;
     int totpPeriod() const { return m_totpPeriod; }
     bool clipboardPending() const { return m_clipboard && m_clipboard->hasPendingClear(); }
 
     int idleTimeoutMs() const { return m_idleTimer.interval(); }
     void setIdleTimeoutMs(int ms);
+    void setTotpRetryBaseMs(int ms) { m_totpRetryBaseMs = ms; }
     bool hasCachedPassphrase() const { return !m_passphrase.isEmpty(); }
+    bool hasCachedDetailSecrets() const;
 
     Q_INVOKABLE void loadVaults();
     Q_INVOKABLE void setSelectedVault(const QString &vault);
@@ -93,8 +105,10 @@ public:
 
     Q_INVOKABLE void setSearchQuery(const QString &query);
     Q_INVOKABLE void selectItem(const QString &title);
+    Q_INVOKABLE void selectItemById(const QString &itemId);
     Q_INVOKABLE void selectIndex(int index);
     Q_INVOKABLE void togglePasswordRevealed();
+    Q_INVOKABLE void retryTotp();
 
     Q_INVOKABLE void copyUsername();
     Q_INVOKABLE void copyPassword(int index = 0);
@@ -130,6 +144,10 @@ signals:
     void totpChanged();
     void clipboardPendingChanged();
     void itemSaved(const QString &title);
+    void addSucceeded(const QString &title);
+    void addFailed(const QString &error);
+    void editSucceeded(const QString &title);
+    void editFailed(const QString &error);
 
 private:
     enum class StatusKind {
@@ -149,9 +167,16 @@ private:
     void setError(const QString &error);
     void setStatus(StatusKind kind, const QString &arg = {}, bool autoClear = true);
     QString formatStatus() const;
-    void rebuildFilteredItems(const QString &preferredTitle = {});
-    void loadDetail(const QString &title);
-    void refreshTotp();
+    int countItemsWithTitle(const QString &title) const;
+    const VaultItemSummary *findItemById(const QString &itemId) const;
+    void rebuildFilteredItems(const QString &preferredItemId = {}, const QString &preferredTitle = {},
+                              bool forceReloadDetail = true);
+    void loadDetail(const QString &itemId, const QString &rawTitle);
+    void refreshTotp(bool force = false);
+    void applyTotpInfo(const TotpInfo &otp);
+    qint64 totpRemainingMs() const;
+    void clearTotpCode();
+    void scheduleTotpRetry();
     void clearDetail();
     void wipeAllSecrets();
     void lockInternal(bool dueToIdle);
@@ -162,8 +187,10 @@ private:
 
     quint64 m_sessionGeneration = 0;
     quint64 m_detailGeneration = 0;
+    quint64 m_totpGeneration = 0;
 
     bool m_unlocked = false;
+    bool m_unlockInFlight = false;
     bool m_busy = false;
     bool m_windowActive = true;
     QStringList m_vaults;
@@ -179,25 +206,34 @@ private:
     QVariantList m_filteredItems;
     QString m_searchQuery;
     QString m_selectedTitle;
+    QString m_selectedItemId;
 
     bool m_detailLoading = false;
+    QString m_loadingItemId;
     bool m_hasDetail = false;
     QString m_detailTitle;
     QString m_detailItemId;
     QString m_detailItemType;
-    QString m_detailUsername;
-    QMap<QString, QString> m_rawDetailFields;
-    QVariantList m_detailFields;
-    QVariantList m_editableFields;
-    QStringList m_detailPasswords;
+    // Sole wipeable backing stores for cached secrets (UTF-8 QByteArray, refcount 1).
+    QMap<QString, QByteArray> m_rawDetailFields;
+    QList<QByteArray> m_rawDetailPasswords;
     bool m_passwordRevealed = false;
+
     bool m_hasTotp = false;
-    QString m_totpCode;
+    bool m_totpInFlight = false;
+    bool m_totpFailed = false;
+    int m_totpRetryCount = 0;
+    int m_totpRetryBaseMs = kDefaultTotpRetryBaseMs;
+    QByteArray m_totpCode;
     int m_totpRemaining = 0;
     int m_totpPeriod = 30;
+    bool m_totpHasAbsoluteExpiry = false;
+    qint64 m_totpExpiresAtEpochMs = 0;
+    qint64 m_totpExpiresAtMonotonicMs = 0;
 
     QTimer m_idleTimer;
     QTimer m_totpTimer;
+    QTimer m_totpRetryTimer;
     QTimer m_statusTimer;
     QElapsedTimer m_lastActivityTick;
 };
