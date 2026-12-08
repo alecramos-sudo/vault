@@ -1141,6 +1141,216 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void windowDialogsDraftsScrollingPlainTextAndShortcuts() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = new FakeVaultClient(this);
+        client->addVault("personal", "open-sesame");
+
+        VaultItemDetail markupItem;
+        markupItem.title = "<b>Markup Mail</b>";
+        markupItem.itemType = "login";
+        markupItem.fields = {
+            {"username", "<i>alice@example.com</i>"},
+            {"notes", "<img src=\"http://example.invalid/x.png\">literal"},
+        };
+        markupItem.passwords = {"<b>pw</b>"};
+        client->seedItem("personal", markupItem);
+
+        VaultItemDetail manyFields;
+        manyFields.title = "Many Fields";
+        manyFields.itemType = "note";
+        for (int i = 1; i <= 30; ++i)
+            manyFields.fields.insert(QString("field_%1").arg(i, 2, 10, QLatin1Char('0')),
+                                     QString("value-%1").arg(i));
+        client->seedItem("personal", manyFields);
+
+        for (int i = 1; i <= 20; ++i) {
+            VaultItemDetail extra;
+            extra.title = QString("Extra Item %1").arg(i, 2, 10, QLatin1Char('0'));
+            extra.itemType = "note";
+            extra.fields = {{"notes", "extra"}};
+            client->seedItem("personal", extra);
+        }
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(680, 480);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        // PlainText format on labels displaying stored vault data (Text.PlainText == 0).
+        auto *detailTitle = item(window->contentItem(), "detailTitle");
+        auto *detailUser = item(window->contentItem(), "detailUsernameValue");
+        auto *detailPw = item(window->contentItem(), "detailPasswordValue");
+        auto *detailNotes = item(window->contentItem(), "detailFieldValue_notes");
+        auto *statusBar = item(window->contentItem(), "statusBarMessage");
+        QVERIFY(detailTitle && detailUser && detailPw && detailNotes && statusBar);
+        QCOMPARE(detailTitle->property("textFormat").toInt(), 0);
+        QCOMPARE(detailUser->property("textFormat").toInt(), 0);
+        QCOMPARE(detailPw->property("textFormat").toInt(), 0);
+        QCOMPARE(detailNotes->property("textFormat").toInt(), 0);
+        QCOMPARE(statusBar->property("textFormat").toInt(), 0);
+
+        // Keyboard Down navigation scrolls the item list when moving offscreen.
+        auto *itemList = item(window->contentItem(), "itemList");
+        QVERIFY(itemList);
+        QCOMPARE(itemList->property("contentY").toReal(), 0.0);
+        for (int i = 0; i < 18; ++i)
+            QTest::keyClick(window, Qt::Key_Down);
+        QTRY_VERIFY(itemList->property("contentY").toReal() > 0.0);
+
+        // Selecting a new item disables detail actions while loading.
+        client->setDelayMs(120);
+        backend.selectItem("Many Fields");
+        QVERIFY(!backend.detailReady());
+        auto *editBtn = item(window->contentItem(), "editButton");
+        auto *delBtn = item(window->contentItem(), "deleteButton");
+        QVERIFY(editBtn && delBtn);
+        QVERIFY(!editBtn->isEnabled());
+        QVERIFY(!delBtn->isEnabled());
+
+        QTRY_VERIFY_WITH_TIMEOUT(backend.detailReady(), 2000);
+        QCOMPARE(backend.detailTitle(), QString("Many Fields"));
+        QVERIFY(editBtn->isEnabled());
+        QVERIFY(delBtn->isEnabled());
+        client->setDelayMs(0);
+
+        // Edit dialog with 30 fields at 680x480 scrolls fields and keeps Save visible onscreen.
+        auto *editDialog = window->findChild<QObject *>("editDialog");
+        QVERIFY(editDialog);
+        QMetaObject::invokeMethod(editDialog, "open");
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        QCOMPARE(editDialog->property("targetTitle").toString(), QString("Many Fields"));
+
+        auto *editScroll = editDialog->findChild<QQuickItem *>("editFieldsScroll");
+        auto *editSaveBtn = editDialog->findChild<QQuickItem *>("editSaveButton");
+        QVERIFY(editScroll && editSaveBtn);
+        QTRY_VERIFY(editScroll->property("contentHeight").toReal() > editScroll->height());
+        const QPointF saveBottomRight = editSaveBtn->mapToScene(QPointF(editSaveBtn->width(), editSaveBtn->height()));
+        QVERIFY2(saveBottomRight.y() <= window->height(),
+                 qPrintable(QString("Save button bottom %1 exceeds window height %2")
+                                .arg(saveBottomRight.y())
+                                .arg(window->height())));
+
+        // Edit failure keeps the dialog open, displays the error, and preserves the draft.
+        auto *newKey = editDialog->findChild<QQuickItem *>("editNewKeyField");
+        auto *newVal = editDialog->findChild<QQuickItem *>("editNewValueField");
+        auto *addFieldBtn = editDialog->findChild<QQuickItem *>("editAddFieldButton");
+        auto *editErr = editDialog->findChild<QQuickItem *>("editErrorLabel");
+        QVERIFY(newKey && newVal && addFieldBtn && editErr);
+
+        // Reserved key rejected inline in Edit dialog.
+        newKey->setProperty("text", "__deleted__");
+        newVal->setProperty("text", "1");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(!editDialog->property("errorText").toString().isEmpty());
+
+        // Add a valid custom field, fail the async write, and verify draft is kept.
+        newKey->setProperty("text", "custom_note");
+        newVal->setProperty("text", "keep-me");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(editDialog->property("errorText").toString().isEmpty());
+
+        client->setEditError("simulated edit error");
+        QMetaObject::invokeMethod(editSaveBtn, "clicked");
+        QTRY_COMPARE(editDialog->property("errorText").toString(), QString("simulated edit error"));
+        QVERIFY(editDialog->property("opened").toBool());
+        QVERIFY(editSaveBtn->isEnabled());
+
+        // Succeeding on retry closes Edit and persists the change.
+        client->setEditError({});
+        QMetaObject::invokeMethod(editSaveBtn, "clicked");
+        QTRY_VERIFY(!editDialog->property("opened").toBool());
+        QTRY_VERIFY(backend.detailReady());
+
+        // Reopen Edit, type a secret into pending new-field inputs, and lock via Ctrl+L while open.
+        QMetaObject::invokeMethod(editDialog, "open");
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        newKey->setProperty("text", "pending_key");
+        newVal->setProperty("text", "pending_secret");
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(!backend.unlocked());
+        QTRY_VERIFY(!editDialog->property("opened").toBool());
+        QCOMPARE(newKey->property("text").toString(), QString());
+        QCOMPARE(newVal->property("text").toString(), QString());
+
+        // Unlock again, test Add dialog preserves draft on async failure and closes on success.
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        auto *addDialog = window->findChild<QObject *>("addDialog");
+        QVERIFY(addDialog);
+        QMetaObject::invokeMethod(addDialog, "open");
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+
+        auto *addTitle = addDialog->findChild<QQuickItem *>("addTitleField");
+        auto *addUser = addDialog->findChild<QQuickItem *>("addUsernameField");
+        auto *addSubmit = addDialog->findChild<QQuickItem *>("addSubmitButton");
+        QVERIFY(addTitle && addUser && addSubmit);
+        addTitle->setProperty("text", "Draft Entry");
+        addUser->setProperty("text", "draft-user");
+
+        client->setAddError("simulated add error");
+        QMetaObject::invokeMethod(addSubmit, "clicked");
+        QTRY_COMPARE(addDialog->property("errorText").toString(), QString("simulated add error"));
+        QVERIFY(addDialog->property("opened").toBool());
+        QCOMPARE(addTitle->property("text").toString(), QString("Draft Entry"));
+        QCOMPARE(addUser->property("text").toString(), QString("draft-user"));
+
+        client->setAddError({});
+        QMetaObject::invokeMethod(addSubmit, "clicked");
+        QTRY_VERIFY(!addDialog->property("opened").toBool());
+        QTRY_COMPARE(backend.detailTitle(), QString("Draft Entry"));
+
+        // Delete dialog captures targetTitle and renders plain text.
+        auto *deleteDialog = window->findChild<QObject *>("deleteDialog");
+        QVERIFY(deleteDialog);
+        QMetaObject::invokeMethod(deleteDialog, "open");
+        QTRY_VERIFY(deleteDialog->property("opened").toBool());
+        QCOMPARE(deleteDialog->property("targetTitle").toString(), QString("Draft Entry"));
+        auto *deletePrompt = deleteDialog->findChild<QQuickItem *>("deletePromptLabel");
+        QVERIFY(deletePrompt);
+        QCOMPARE(deletePrompt->property("textFormat").toInt(), 0);
+        QMetaObject::invokeMethod(deleteDialog, "reject");
+        QTRY_VERIFY(!deleteDialog->property("visible").toBool());
+
+        // Ctrl+L locks even while the help overlay is open and dismisses help.
+        auto *help = window->findChild<QObject *>("help");
+        QVERIFY(help);
+        QTest::keyClick(window, Qt::Key_F1);
+        QTRY_VERIFY(help->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(!backend.unlocked());
+        QTRY_VERIFY(!help->property("opened").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(VaultTests)

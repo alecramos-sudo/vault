@@ -42,7 +42,10 @@ ApplicationWindow {
 
     function currentFilteredIndex() {
         for (let i = 0; i < backend.filteredItems.length; ++i) {
-            if (backend.filteredItems[i].title === backend.selectedTitle)
+            const row = backend.filteredItems[i]
+            if (backend.selectedItemId.length > 0 && row.itemId === backend.selectedItemId)
+                return i
+            if (backend.selectedItemId.length === 0 && row.title === backend.selectedTitle)
                 return i
         }
         return -1
@@ -58,6 +61,7 @@ ApplicationWindow {
         else
             idx = Math.max(0, Math.min(count - 1, idx + delta))
         backend.selectIndex(idx)
+        itemList.positionViewAtIndex(idx, ListView.Contain)
     }
 
     function submitUnlock() {
@@ -78,7 +82,37 @@ ApplicationWindow {
                 addDialog.close()
                 editDialog.close()
                 deleteDialog.close()
+                help.close()
                 Qt.callLater(function() { passphraseField.forceActiveFocus() })
+            }
+        }
+        function onSelectedTitleChanged() {
+            const idx = win.currentFilteredIndex()
+            if (idx >= 0)
+                itemList.positionViewAtIndex(idx, ListView.Contain)
+        }
+        function onAddSucceeded() {
+            if (addDialog.opened) {
+                addDialog.submitting = false
+                addDialog.accept()
+            }
+        }
+        function onAddFailed(error) {
+            if (addDialog.opened) {
+                addDialog.submitting = false
+                addDialog.errorText = error
+            }
+        }
+        function onEditSucceeded() {
+            if (editDialog.opened) {
+                editDialog.submitting = false
+                editDialog.accept()
+            }
+        }
+        function onEditFailed(error) {
+            if (editDialog.opened) {
+                editDialog.submitting = false
+                editDialog.errorText = error
             }
         }
     }
@@ -86,15 +120,23 @@ ApplicationWindow {
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
-    Shortcut { sequence: "Ctrl+L"; enabled: backend.unlocked && !win.dialogOpen; onActivated: backend.lock() }
+    Shortcut {
+        sequence: "Ctrl+L"
+        context: Qt.ApplicationShortcut
+        enabled: backend.unlocked
+        onActivated: {
+            help.close()
+            backend.lock()
+        }
+    }
     Shortcut { sequence: "Ctrl+N"; enabled: backend.unlocked && !win.dialogOpen; onActivated: addDialog.open() }
-    Shortcut { sequence: "Ctrl+E"; enabled: backend.unlocked && backend.hasDetail && !win.dialogOpen; onActivated: editDialog.open() }
+    Shortcut { sequence: "Ctrl+E"; enabled: backend.detailReady && !win.dialogOpen; onActivated: editDialog.open() }
     Shortcut { sequence: "Ctrl+F"; enabled: backend.unlocked && !win.dialogOpen; onActivated: { searchField.forceActiveFocus(); searchField.selectAll() } }
-    Shortcut { sequence: "Ctrl+R"; enabled: backend.unlocked && backend.hasDetail && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.togglePasswordRevealed() }
-    Shortcut { sequence: "Ctrl+U"; enabled: backend.unlocked && backend.detailUsername.length > 0 && !win.dialogOpen; onActivated: backend.copyUsername() }
-    Shortcut { sequence: "Ctrl+P"; enabled: backend.unlocked && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.copyPassword(0) }
-    Shortcut { sequence: "Ctrl+T"; enabled: backend.unlocked && backend.hasTotp && !win.dialogOpen; onActivated: backend.copyTotp() }
-    Shortcut { sequence: "Ctrl+Backspace"; enabled: backend.unlocked && backend.hasDetail && !win.dialogOpen; onActivated: deleteDialog.open() }
+    Shortcut { sequence: "Ctrl+R"; enabled: backend.detailReady && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.togglePasswordRevealed() }
+    Shortcut { sequence: "Ctrl+U"; enabled: backend.detailReady && backend.detailUsername.length > 0 && !win.dialogOpen; onActivated: backend.copyUsername() }
+    Shortcut { sequence: "Ctrl+P"; enabled: backend.detailReady && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.copyPassword(0) }
+    Shortcut { sequence: "Ctrl+T"; enabled: backend.detailReady && backend.totpValid && !win.dialogOpen; onActivated: backend.copyTotp() }
+    Shortcut { sequence: "Ctrl+Backspace"; enabled: backend.detailReady && !win.dialogOpen; onActivated: deleteDialog.open() }
     Shortcut { sequence: "Up"; enabled: backend.unlocked && !win.dialogOpen; onActivated: win.moveSelection(-1) }
     Shortcut { sequence: "Down"; enabled: backend.unlocked && !win.dialogOpen; onActivated: win.moveSelection(1) }
     Shortcut { sequence: "Escape"; enabled: backend.unlocked && !win.dialogOpen && backend.searchQuery.length > 0; onActivated: backend.setSearchQuery("") }
@@ -163,6 +205,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         visible: backend.errorMessage.length > 0
                         text: backend.errorMessage
+                        textFormat: Text.PlainText
                         color: theme.colors.red
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignHCenter
@@ -173,6 +216,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         visible: backend.statusMessage.length > 0 && backend.errorMessage.length === 0
                         text: backend.statusMessage
+                        textFormat: Text.PlainText
                         color: theme.colors.muted || theme.foreground
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignHCenter
@@ -246,6 +290,7 @@ ApplicationWindow {
                                     Label {
                                         Layout.fillWidth: true
                                         text: backend.selectedVault.length > 0 ? backend.selectedVault : qsTr("Vault")
+                                        textFormat: Text.PlainText
                                         font.pixelSize: 16
                                         font.bold: true
                                         elide: Text.ElideRight
@@ -313,7 +358,9 @@ ApplicationWindow {
                                         delegate: Rectangle {
                                             required property int index
                                             required property var modelData
-                                            readonly property bool selected: modelData.title === backend.selectedTitle
+                                            readonly property bool selected: backend.selectedItemId.length > 0
+                                                                           ? modelData.itemId === backend.selectedItemId
+                                                                           : modelData.title === backend.selectedTitle
 
                                             width: ListView.view.width
                                             height: 48
@@ -329,6 +376,7 @@ ApplicationWindow {
                                                 Label {
                                                     Layout.fillWidth: true
                                                     text: modelData.title
+                                                    textFormat: Text.PlainText
                                                     font.bold: selected
                                                     horizontalAlignment: Text.AlignLeft
                                                     elide: Text.ElideRight
@@ -336,6 +384,7 @@ ApplicationWindow {
 
                                                 Label {
                                                     text: win.localizedType(modelData.itemType)
+                                                    textFormat: Text.PlainText
                                                     font.pixelSize: 11
                                                     color: theme.colors.muted || theme.foreground
                                                 }
@@ -343,7 +392,7 @@ ApplicationWindow {
 
                                             MouseArea {
                                                 anchors.fill: parent
-                                                onClicked: backend.selectItem(modelData.title)
+                                                onClicked: backend.selectItemById(modelData.itemId)
                                             }
                                         }
                                     }
@@ -420,6 +469,7 @@ ApplicationWindow {
                                                 objectName: "detailTitle"
                                                 Layout.fillWidth: true
                                                 text: backend.detailTitle
+                                                textFormat: Text.PlainText
                                                 font.pixelSize: 24
                                                 font.bold: true
                                                 horizontalAlignment: Text.AlignLeft
@@ -429,6 +479,7 @@ ApplicationWindow {
                                             Label {
                                                 Layout.fillWidth: true
                                                 text: win.localizedType(backend.detailItemType)
+                                                textFormat: Text.PlainText
                                                 font.pixelSize: 12
                                                 horizontalAlignment: Text.AlignLeft
                                                 color: theme.colors.muted || theme.foreground
@@ -438,6 +489,7 @@ ApplicationWindow {
                                         Button {
                                             objectName: "editButton"
                                             text: qsTr("Edit")
+                                            enabled: backend.detailReady
                                             Material.roundedScale: theme.radius
                                             focusPolicy: Qt.NoFocus
                                             onClicked: editDialog.open()
@@ -448,13 +500,14 @@ ApplicationWindow {
                                             objectName: "deleteButton"
                                             text: qsTr("Remove")
                                             flat: true
+                                            enabled: backend.detailReady
                                             Material.roundedScale: theme.radius
                                             focusPolicy: Qt.NoFocus
                                             onClicked: deleteDialog.open()
                                             contentItem: Label {
                                                 text: deleteButton.text
                                                 font: deleteButton.font
-                                                color: theme.colors.red
+                                                color: deleteButton.enabled ? theme.colors.red : (theme.colors.muted || theme.foreground)
                                                 horizontalAlignment: Text.AlignHCenter
                                                 verticalAlignment: Text.AlignVCenter
                                             }
@@ -492,6 +545,7 @@ ApplicationWindow {
                                                     objectName: "detailUsernameValue"
                                                     Layout.fillWidth: true
                                                     text: backend.detailUsername
+                                                    textFormat: Text.PlainText
                                                     horizontalAlignment: Text.AlignLeft
                                                     elide: Text.ElideRight
                                                 }
@@ -500,6 +554,7 @@ ApplicationWindow {
                                             Button {
                                                 objectName: "copyUsernameButton"
                                                 text: qsTr("Copy")
+                                                enabled: backend.detailReady
                                                 Material.roundedScale: theme.radius
                                                 focusPolicy: Qt.NoFocus
                                                 onClicked: backend.copyUsername()
@@ -547,6 +602,7 @@ ApplicationWindow {
                                                         Layout.fillWidth: true
                                                         // Fixed-width mask avoids leaking password length.
                                                         text: backend.passwordRevealed ? modelData : "••••••••••"
+                                                        textFormat: Text.PlainText
                                                         font.family: "monospace"
                                                         horizontalAlignment: Text.AlignLeft
                                                         wrapMode: Text.WrapAnywhere
@@ -555,6 +611,7 @@ ApplicationWindow {
                                                     Button {
                                                         objectName: index === 0 ? "revealButton" : ("revealButton_" + index)
                                                         visible: index === 0
+                                                        enabled: backend.detailReady
                                                         text: backend.passwordRevealed ? qsTr("Hide") : qsTr("Reveal")
                                                         flat: true
                                                         Material.roundedScale: theme.radius
@@ -564,6 +621,7 @@ ApplicationWindow {
 
                                                     Button {
                                                         objectName: index === 0 ? "copyPasswordButton" : ("copyPasswordButton_" + index)
+                                                        enabled: backend.detailReady
                                                         text: qsTr("Copy")
                                                         Material.roundedScale: theme.radius
                                                         focusPolicy: Qt.NoFocus
@@ -607,21 +665,27 @@ ApplicationWindow {
 
                                                     Label {
                                                         objectName: "detailTotpValue"
-                                                        text: win.formatTotpCode(backend.totpCode)
+                                                        text: backend.totpValid ? win.formatTotpCode(backend.totpCode) : "—"
+                                                        textFormat: Text.PlainText
                                                         font.family: "monospace"
                                                         font.pixelSize: 20
                                                         font.bold: true
-                                                        color: theme.accent
+                                                        color: backend.totpValid ? theme.accent : (theme.colors.muted || theme.foreground)
                                                     }
 
                                                     Label {
                                                         objectName: "detailTotpRemaining"
                                                         text: {
                                                             const _lang = translator.language
-                                                            return qsTr("%1 s").arg(backend.totpRemaining.toLocaleString(Qt.locale(), 'f', 0))
+                                                            if (backend.totpValid)
+                                                                return qsTr("%1 s").arg(backend.totpRemaining.toLocaleString(Qt.locale(), 'f', 0))
+                                                            if (backend.totpFailed)
+                                                                return qsTr("Refresh failed")
+                                                            return qsTr("Refreshing…")
                                                         }
+                                                        textFormat: Text.PlainText
                                                         font.pixelSize: 12
-                                                        color: backend.totpRemaining <= 5
+                                                        color: (backend.totpFailed || (backend.totpValid && backend.totpRemaining <= 5))
                                                                ? theme.colors.red
                                                                : (theme.colors.muted || theme.foreground)
                                                     }
@@ -631,8 +695,20 @@ ApplicationWindow {
                                             }
 
                                             Button {
+                                                objectName: "retryTotpButton"
+                                                visible: backend.totpFailed
+                                                enabled: backend.detailReady
+                                                text: qsTr("Retry")
+                                                flat: true
+                                                Material.roundedScale: theme.radius
+                                                focusPolicy: Qt.NoFocus
+                                                onClicked: backend.retryTotp()
+                                            }
+
+                                            Button {
                                                 objectName: "copyTotpButton"
                                                 text: qsTr("Copy")
+                                                enabled: backend.detailReady && backend.totpValid
                                                 Material.roundedScale: theme.radius
                                                 focusPolicy: Qt.NoFocus
                                                 onClicked: backend.copyTotp()
@@ -675,18 +751,22 @@ ApplicationWindow {
                                                         spacing: 2
 
                                                         Label {
+                                                            objectName: "detailFieldKey_" + modelData.key
                                                             Layout.fillWidth: true
                                                             text: modelData.key
+                                                            textFormat: Text.PlainText
                                                             font.pixelSize: 12
                                                             horizontalAlignment: Text.AlignLeft
                                                             color: theme.colors.muted || theme.foreground
                                                         }
 
                                                         Label {
+                                                            objectName: "detailFieldValue_" + modelData.key
                                                             Layout.fillWidth: true
                                                             text: modelData.sensitive && !backend.passwordRevealed
                                                                   ? "••••••••••"
                                                                   : modelData.value
+                                                            textFormat: Text.PlainText
                                                             horizontalAlignment: Text.AlignLeft
                                                             wrapMode: Text.Wrap
                                                         }
@@ -695,6 +775,7 @@ ApplicationWindow {
                                                     Button {
                                                         text: qsTr("Copy")
                                                         flat: true
+                                                        enabled: backend.detailReady
                                                         Material.roundedScale: theme.radius
                                                         focusPolicy: Qt.NoFocus
                                                         onClicked: backend.copyField(modelData.key)
@@ -734,6 +815,7 @@ ApplicationWindow {
                                 elide: Text.ElideRight
                                 font.pixelSize: 12
                                 text: backend.errorMessage.length > 0 ? backend.errorMessage : backend.statusMessage
+                                textFormat: Text.PlainText
                                 color: backend.errorMessage.length > 0
                                        ? theme.colors.red
                                        : (theme.colors.muted || theme.foreground)
@@ -766,6 +848,9 @@ ApplicationWindow {
             radius: theme.radius
         }
 
+        property string errorText: ""
+        property bool submitting: false
+
         function resetFields() {
             addTitleField.text = ""
             addTypeCombo.currentIndex = 0
@@ -774,12 +859,15 @@ ApplicationWindow {
             addTotpField.text = ""
             addUrlField.text = ""
             addNotesField.text = ""
+            addDialog.errorText = ""
+            addDialog.submitting = false
         }
 
         onOpened: {
             resetFields()
             addTitleField.forceActiveFocus()
         }
+        onAboutToHide: resetFields()
         onClosed: resetFields()
 
         ColumnLayout {
@@ -787,62 +875,98 @@ ApplicationWindow {
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            TextField {
-                id: addTitleField
-                objectName: "addTitleField"
+            Flickable {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 380
-                placeholderText: qsTr("Title")
-                Material.roundedScale: theme.radius
+                Layout.preferredHeight: Math.min(addFieldsColumn.implicitHeight + 12, Math.max(120, win.height - 220))
+                Layout.maximumHeight: Math.max(120, win.height - 220)
+                clip: true
+                contentWidth: width
+                contentHeight: addFieldsColumn.implicitHeight + 12
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                ColumnLayout {
+                    id: addFieldsColumn
+                    y: 8
+                    width: parent.width - 8
+                    spacing: 10
+
+                    TextField {
+                        id: addTitleField
+                        objectName: "addTitleField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Title")
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+
+                    ComboBox {
+                        id: addTypeCombo
+                        objectName: "addTypeCombo"
+                        Layout.fillWidth: true
+                        enabled: !addDialog.submitting
+                        model: win.itemTypes.map(function(t) { return win.localizedType(t) })
+                        Material.roundedScale: theme.radius
+                    }
+
+                    TextField {
+                        id: addUsernameField
+                        objectName: "addUsernameField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Username")
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+
+                    TextField {
+                        id: addPasswordField
+                        objectName: "addPasswordField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Password")
+                        echoMode: TextInput.Password
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+
+                    TextField {
+                        id: addTotpField
+                        objectName: "addTotpField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("TOTP secret (optional)")
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+
+                    TextField {
+                        id: addUrlField
+                        objectName: "addUrlField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("URL (optional)")
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+
+                    TextField {
+                        id: addNotesField
+                        objectName: "addNotesField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Notes (optional)")
+                        enabled: !addDialog.submitting
+                        Material.roundedScale: theme.radius
+                    }
+                }
             }
 
-            ComboBox {
-                id: addTypeCombo
-                objectName: "addTypeCombo"
+            Label {
+                id: addErrorLabel
+                objectName: "addErrorLabel"
                 Layout.fillWidth: true
-                model: win.itemTypes.map(function(t) { return win.localizedType(t) })
-                Material.roundedScale: theme.radius
-            }
-
-            TextField {
-                id: addUsernameField
-                objectName: "addUsernameField"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Username")
-                Material.roundedScale: theme.radius
-            }
-
-            TextField {
-                id: addPasswordField
-                objectName: "addPasswordField"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Password")
-                echoMode: TextInput.Password
-                Material.roundedScale: theme.radius
-            }
-
-            TextField {
-                id: addTotpField
-                objectName: "addTotpField"
-                Layout.fillWidth: true
-                placeholderText: qsTr("TOTP secret (optional)")
-                Material.roundedScale: theme.radius
-            }
-
-            TextField {
-                id: addUrlField
-                objectName: "addUrlField"
-                Layout.fillWidth: true
-                placeholderText: qsTr("URL (optional)")
-                Material.roundedScale: theme.radius
-            }
-
-            TextField {
-                id: addNotesField
-                objectName: "addNotesField"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Notes (optional)")
-                Material.roundedScale: theme.radius
+                visible: addDialog.errorText.length > 0
+                text: addDialog.errorText
+                textFormat: Text.PlainText
+                color: theme.colors.red
+                wrapMode: Text.Wrap
             }
 
             RowLayout {
@@ -864,14 +988,15 @@ ApplicationWindow {
                     objectName: "addSubmitButton"
                     text: qsTr("Add")
                     highlighted: true
-                    enabled: addTitleField.text.trim().length > 0 && !backend.busy
+                    enabled: addTitleField.text.trim().length > 0 && !addDialog.submitting && !backend.busy
                     Material.roundedScale: theme.radius
                     onClicked: {
+                        addDialog.errorText = ""
+                        addDialog.submitting = true
                         const chosenType = win.itemTypes[addTypeCombo.currentIndex] || "login"
                         backend.addItem(addTitleField.text, chosenType, addUsernameField.text,
                                         addPasswordField.text, addTotpField.text, addUrlField.text,
                                         addNotesField.text)
-                        addDialog.accept()
                     }
                     contentItem: Label {
                         text: addSubmitButton.text
@@ -894,21 +1019,53 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        title: qsTr("Edit %1").arg(backend.detailTitle)
+        title: qsTr("Edit %1").arg(editDialog.targetTitle)
         Material.roundedScale: theme.radius
         background: Rectangle {
             color: theme.background
             border.color: theme.colors.selection
             radius: theme.radius
         }
+        header: Label {
+            objectName: "editDialogTitle"
+            text: editDialog.title
+            textFormat: Text.PlainText
+            font.pixelSize: 18
+            font.bold: true
+            elide: Text.ElideRight
+            leftPadding: 24
+            rightPadding: 24
+            topPadding: 20
+            bottomPadding: 8
+        }
+
+        property string targetItemId: ""
+        property string targetTitle: ""
+        property string originalItemType: ""
+        property string errorText: ""
+        property bool submitting: false
+
+        function isReservedFieldKey(key) {
+            return key === "title" || key === "password" || key === "__deleted__"
+                   || key === "__type__" || key.indexOf("__") === 0
+        }
 
         onOpened: {
+            if (!backend.detailReady) {
+                close()
+                return
+            }
+            editDialog.targetItemId = backend.detailItemId
+            editDialog.targetTitle = backend.detailTitle
+            editDialog.originalItemType = backend.detailItemType
+            editDialog.errorText = ""
+            editDialog.submitting = false
             editRowsModel.clear()
             for (let i = 0; i < backend.editableFields.length; ++i) {
                 const f = backend.editableFields[i]
-                editRowsModel.append({ fieldKey: f.key, fieldValue: f.value })
+                editRowsModel.append({ fieldKey: f.key, fieldValue: f.value, originalValue: f.value, isNew: false })
             }
-            const typeIdx = win.itemTypes.indexOf(backend.detailItemType)
+            const typeIdx = win.itemTypes.indexOf(editDialog.originalItemType)
             editTypeCombo.currentIndex = typeIdx >= 0 ? typeIdx : 0
             editNewPasswordField.text = ""
             editNewKeyField.text = ""
@@ -916,10 +1073,20 @@ ApplicationWindow {
             editTypeCombo.forceActiveFocus()
         }
 
-        onClosed: {
+        function clearDraft() {
+            editDialog.targetItemId = ""
+            editDialog.targetTitle = ""
+            editDialog.originalItemType = ""
+            editDialog.errorText = ""
+            editDialog.submitting = false
             editNewPasswordField.text = ""
+            editNewKeyField.text = ""
+            editNewValueField.text = ""
             editRowsModel.clear()
         }
+
+        onAboutToHide: clearDraft()
+        onClosed: clearDraft()
 
         ColumnLayout {
             spacing: 10
@@ -930,32 +1097,56 @@ ApplicationWindow {
                 id: editTypeCombo
                 Layout.fillWidth: true
                 Layout.preferredWidth: 420
+                enabled: !editDialog.submitting
                 model: win.itemTypes.map(function(t) { return win.localizedType(t) })
                 Material.roundedScale: theme.radius
             }
 
-            Repeater {
-                model: editRowsModel
-                delegate: RowLayout {
-                    required property int index
-                    required property string fieldKey
-                    required property string fieldValue
-                    Layout.fillWidth: true
-                    spacing: 8
+            Flickable {
+                id: editFieldsScroll
+                objectName: "editFieldsScroll"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(editFieldsColumn.implicitHeight + 12, Math.max(72, win.height - 370))
+                Layout.maximumHeight: Math.max(72, win.height - 370)
+                clip: true
+                contentWidth: width
+                contentHeight: editFieldsColumn.implicitHeight + 12
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                    Label {
-                        Layout.preferredWidth: 110
-                        text: fieldKey
-                        elide: Text.ElideRight
-                        color: theme.colors.muted || theme.foreground
-                    }
+                ColumnLayout {
+                    id: editFieldsColumn
+                    y: 8
+                    width: editFieldsScroll.width - 8
+                    spacing: 10
 
-                    TextField {
-                        Layout.fillWidth: true
-                        text: fieldValue
-                        placeholderText: qsTr("Value")
-                        Material.roundedScale: theme.radius
-                        onTextEdited: editRowsModel.setProperty(index, "fieldValue", text)
+                    Repeater {
+                        model: editRowsModel
+                        delegate: RowLayout {
+                            required property int index
+                            required property string fieldKey
+                            required property string fieldValue
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label {
+                                Layout.preferredWidth: 110
+                                text: fieldKey
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: theme.colors.muted || theme.foreground
+                            }
+
+                            TextField {
+                                objectName: "editFieldInput_" + fieldKey
+                                Layout.fillWidth: true
+                                text: fieldValue
+                                enabled: !editDialog.submitting
+                                placeholderText: qsTr("Value")
+                                Material.roundedScale: theme.radius
+                                onTextEdited: editRowsModel.setProperty(index, "fieldValue", text)
+                            }
+                        }
                     }
                 }
             }
@@ -968,6 +1159,7 @@ ApplicationWindow {
                     id: editNewKeyField
                     objectName: "editNewKeyField"
                     Layout.preferredWidth: 110
+                    enabled: !editDialog.submitting
                     placeholderText: qsTr("New field")
                     Material.roundedScale: theme.radius
                 }
@@ -976,6 +1168,7 @@ ApplicationWindow {
                     id: editNewValueField
                     objectName: "editNewValueField"
                     Layout.fillWidth: true
+                    enabled: !editDialog.submitting
                     placeholderText: qsTr("Value")
                     Material.roundedScale: theme.radius
                 }
@@ -983,13 +1176,27 @@ ApplicationWindow {
                 Button {
                     objectName: "editAddFieldButton"
                     text: qsTr("Add")
-                    enabled: editNewKeyField.text.trim().length > 0
+                    enabled: editNewKeyField.text.trim().length > 0 && !editDialog.submitting
                     Material.roundedScale: theme.radius
                     onClicked: {
                         const k = editNewKeyField.text.trim()
                         if (k.length === 0)
                             return
-                        editRowsModel.append({ fieldKey: k, fieldValue: editNewValueField.text })
+                        if (k.indexOf("=") >= 0) {
+                            editDialog.errorText = qsTr("Field names cannot be empty or contain '='.")
+                            return
+                        }
+                        if (editDialog.isReservedFieldKey(k)) {
+                            editDialog.errorText = qsTr("Reserved internal field names cannot be edited.")
+                            return
+                        }
+                        editDialog.errorText = ""
+                        editRowsModel.append({
+                            fieldKey: k,
+                            fieldValue: editNewValueField.text,
+                            originalValue: "",
+                            isNew: true
+                        })
                         editNewKeyField.text = ""
                         editNewValueField.text = ""
                     }
@@ -1000,9 +1207,21 @@ ApplicationWindow {
                 id: editNewPasswordField
                 objectName: "editNewPasswordField"
                 Layout.fillWidth: true
+                enabled: !editDialog.submitting
                 placeholderText: qsTr("New password (leave blank to keep)")
                 echoMode: TextInput.Password
                 Material.roundedScale: theme.radius
+            }
+
+            Label {
+                id: editErrorLabel
+                objectName: "editErrorLabel"
+                Layout.fillWidth: true
+                visible: editDialog.errorText.length > 0
+                text: editDialog.errorText
+                textFormat: Text.PlainText
+                color: theme.colors.red
+                wrapMode: Text.Wrap
             }
 
             RowLayout {
@@ -1024,17 +1243,26 @@ ApplicationWindow {
                     objectName: "editSaveButton"
                     text: qsTr("Save")
                     highlighted: true
-                    enabled: !backend.busy
+                    enabled: editDialog.targetTitle.length > 0 && !editDialog.submitting && !backend.busy
                     Material.roundedScale: theme.radius
                     onClicked: {
+                        editDialog.errorText = ""
                         const out = []
                         for (let i = 0; i < editRowsModel.count; ++i) {
                             const row = editRowsModel.get(i)
-                            out.push({ key: row.fieldKey, value: row.fieldValue })
+                            if (row.isNew || row.fieldValue !== row.originalValue) {
+                                out.push({
+                                    key: row.fieldKey,
+                                    value: row.fieldValue,
+                                    originalValue: row.originalValue,
+                                    isNew: row.isNew
+                                })
+                            }
                         }
-                        const chosenType = win.itemTypes[editTypeCombo.currentIndex] || backend.detailItemType
-                        backend.editItem(backend.detailTitle, chosenType, out, editNewPasswordField.text)
-                        editDialog.accept()
+                        const chosenType = win.itemTypes[editTypeCombo.currentIndex] || editDialog.originalItemType
+                        const typeUpdate = chosenType !== editDialog.originalItemType ? chosenType : ""
+                        editDialog.submitting = true
+                        backend.editItem(editDialog.targetTitle, typeUpdate, out, editNewPasswordField.text)
                     }
                     contentItem: Label {
                         text: editSaveButton.text
@@ -1063,16 +1291,35 @@ ApplicationWindow {
             radius: theme.radius
         }
 
+        property string targetItemId: ""
+        property string targetTitle: ""
+
+        onOpened: {
+            if (!backend.detailReady) {
+                close()
+                return
+            }
+            deleteDialog.targetItemId = backend.detailItemId
+            deleteDialog.targetTitle = backend.detailTitle
+        }
+
+        onClosed: {
+            deleteDialog.targetItemId = ""
+            deleteDialog.targetTitle = ""
+        }
+
         ColumnLayout {
             spacing: 16
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
             Label {
+                objectName: "deletePromptLabel"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 340
                 wrapMode: Text.Wrap
-                text: qsTr("Remove \"%1\" from this vault?").arg(backend.detailTitle)
+                text: qsTr("Remove \"%1\" from this vault?").arg(deleteDialog.targetTitle)
+                textFormat: Text.PlainText
             }
 
             RowLayout {
@@ -1093,15 +1340,16 @@ ApplicationWindow {
                     objectName: "confirmDeleteButton"
                     text: qsTr("Remove")
                     highlighted: true
+                    enabled: deleteDialog.targetTitle.length > 0 && !backend.busy
                     Material.roundedScale: theme.radius
                     onClicked: {
-                        backend.removeItem(backend.detailTitle)
+                        backend.removeItem(deleteDialog.targetTitle)
                         deleteDialog.accept()
                     }
                     contentItem: Label {
                         text: confirmDeleteButton.text
                         font: confirmDeleteButton.font
-                        color: theme.accentForeground
+                        color: confirmDeleteButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
