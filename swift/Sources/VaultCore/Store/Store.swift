@@ -54,7 +54,14 @@ public final class Store: @unchecked Sendable {
 	private var db: OpaquePointer?
 	private let lock = NSRecursiveLock()
 
+	private static func rejectURIPath(_ path: String) throws {
+		if path.lowercased().hasPrefix("file:") {
+			throw StoreError(description: "database path must be a file path, not a SQLite URI")
+		}
+	}
+
 	public init(path: String) throws {
+		try Self.rejectURIPath(path)
 		self.path = path
 		var handle: OpaquePointer?
 		guard sqlite3_open(path, &handle) == SQLITE_OK, let h = handle else {
@@ -315,6 +322,7 @@ public final class Store: @unchecked Sendable {
 	// any failure to read (busy, locked, I/O) throws, so callers can
 	// fail closed instead of reading a failed probe as "flag not set".
 	public static func peekMeta(path: String, _ k: String) throws -> String? {
+		try rejectURIPath(path)
 		var handle: OpaquePointer?
 		defer { sqlite3_close(handle) }
 		guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let h = handle else {
