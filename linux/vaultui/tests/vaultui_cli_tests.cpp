@@ -1,13 +1,13 @@
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "cli_test_env.h"
 #include "processvaultclient.h"
 
 // Real-CLI integration test. Only built and registered by CMake when VAULT_BIN
-// is supplied at configure time. Uses an isolated temporary VAULT_HOME and a
-// throwaway passphrase; never reads ~/.config/vault.
+// is supplied at configure time. Uses an isolated temporary HOME/XDG/VAULT_HOME
+// and a throwaway passphrase; never reads ~/.config/vault.
 class VaultCliTests : public QObject {
     Q_OBJECT
 
@@ -16,19 +16,17 @@ private slots:
         const QString bin = qEnvironmentVariable("VAULT_BIN");
         QVERIFY2(!bin.isEmpty(), "VAULT_BIN must be set for vaultui_cli_tests");
 
-        QTemporaryDir homeDir;
-        QVERIFY(homeDir.isValid());
+        QTemporaryDir sandbox;
+        QVERIFY(sandbox.isValid());
+        ScopedIsolatedEnv isolated(sandbox.path());
+        QVERIFY(isolated.isReady());
 
         const QByteArray passphrase("throwaway-integration-passphrase");
         const QString vaultName = "testvault";
 
-        // Initialize a fresh throwaway vault under the temp VAULT_HOME.
+        // Initialize a fresh throwaway vault under the isolated temp VAULT_HOME.
         QProcess initProc;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.remove("VAULT_PASSPHRASE");
-        env.remove("VAULT_PASSPHRASE_FILE");
-        env.insert("VAULT_HOME", homeDir.path());
-        initProc.setProcessEnvironment(env);
+        initProc.setProcessEnvironment(isolated.processEnvironment());
         initProc.start(bin, {"--json", "--passphrase-stdin", "--vault", vaultName, "init"});
         QVERIFY(initProc.waitForStarted(5000));
         initProc.write(passphrase + "\n");
@@ -36,7 +34,7 @@ private slots:
         QVERIFY(initProc.waitForFinished(30000));
         QCOMPARE(initProc.exitCode(), 0);
 
-        ProcessVaultClient client(bin, homeDir.path());
+        ProcessVaultClient client(bin, isolated.vaultHome());
 
         // vaults
         bool done = false;
