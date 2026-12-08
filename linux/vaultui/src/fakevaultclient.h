@@ -13,10 +13,21 @@ public:
     explicit FakeVaultClient(QObject *parent = nullptr);
 
     void addVault(const QString &name, const QByteArray &passphrase);
+    void removeVault(const QString &name);
     void seedItem(const QString &vault, const VaultItemDetail &detail);
+    void updateItemField(const QString &vault, const QString &title, const QString &key, const QString &value);
     void setListVaultsError(const QString &error) { m_listVaultsError = error; }
     void setTotpOverride(const QString &vault, const QString &title, const TotpInfo &otp);
+    void setTotpError(const QString &error) { m_totpError = error; }
+    void setAddError(const QString &error) { m_addError = error; }
+    void setEditError(const QString &error) { m_editError = error; }
     void setDelayMs(int ms) { m_delayMs = ms; }
+    int getItemCallCount() const { return m_getItemCallCount; }
+    int getTotpCallCount() const { return m_getTotpCallCount; }
+    void resetCallCounts() {
+        m_getItemCallCount = 0;
+        m_getTotpCallCount = 0;
+    }
 
     // Populates a self-contained demo vault with made-up credentials for look checks.
     static FakeVaultClient *createDemo(QObject *parent = nullptr);
@@ -55,6 +66,11 @@ private:
     QStringList m_vaultOrder;
     QHash<QString, VaultRecord> m_vaults;
     QString m_listVaultsError;
+    QString m_totpError;
+    QString m_addError;
+    QString m_editError;
     int m_nextId = 1;
     int m_delayMs = 0;
+    int m_getItemCallCount = 0;
+    int m_getTotpCallCount = 0;
 };

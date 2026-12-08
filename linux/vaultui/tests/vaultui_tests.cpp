@@ -215,6 +215,22 @@ FakeVaultClient *makeTestClient(QObject *parent = nullptr) {
     return client;
 }
 
+struct EnvGuard {
+    QByteArray name;
+    bool hadValue = false;
+    QByteArray previous;
+
+    explicit EnvGuard(const char *varName)
+        : name(varName), hadValue(qEnvironmentVariableIsSet(varName)), previous(qgetenv(varName)) {}
+
+    ~EnvGuard() {
+        if (hadValue)
+            qputenv(name.constData(), previous);
+        else
+            qunsetenv(name.constData());
+    }
+};
+
 void typeText(QWindow *window, const QString &text) {
     for (const QChar ch : text)
         QTest::keyClick(window, ch.toLatin1());
@@ -405,7 +421,10 @@ private slots:
         QVERIFY(writeFile(fakeBin, script));
         QFile::setPermissions(fakeBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
+        EnvGuard passGuard("VAULT_PASSPHRASE");
+        EnvGuard passFileGuard("VAULT_PASSPHRASE_FILE");
         qputenv("VAULT_PASSPHRASE", "ambient-must-not-leak");
+        qputenv("VAULT_PASSPHRASE_FILE", "/tmp/ambient-passphrase-file");
         ProcessVaultClient client(fakeBin);
         bool called = false;
         VaultVoidResult outcome;
@@ -416,7 +435,6 @@ private slots:
                            called = true;
                        });
         QTRY_VERIFY(called);
-        qunsetenv("VAULT_PASSPHRASE");
 
         QVERIFY2(outcome.ok, qPrintable(outcome.error));
 
@@ -439,6 +457,103 @@ private slots:
         QVERIFY(stdinFile.open(QIODevice::ReadOnly));
         QCOMPARE(stdinFile.readAll(),
                  QByteArray("top-secret-pass\nusername=alice\npin=9988\nitem-pw-xyz\n"));
+    }
+
+    void processClientResolvesBareBinaryViaPathAndRejectsReservedFields() {
+        QTemporaryDir pathDir;
+        QTemporaryDir cwdDir;
+        const QString pathBin = pathDir.filePath("custom-vault-cli");
+        const QString cwdBin = cwdDir.filePath("custom-vault-cli");
+        QVERIFY(writeFile(pathBin, "#!/bin/bash\nprintf '{\"ok\":true}\\n'\n"));
+        QVERIFY(writeFile(cwdBin, "#!/bin/bash\nexit 99\n"));
+        QFile::setPermissions(pathBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QFile::setPermissions(cwdBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString origCwd = QDir::currentPath();
+        struct CwdGuard {
+            QString orig;
+            ~CwdGuard() { QDir::setCurrent(orig); }
+        } cwdGuard{origCwd};
+        QVERIFY(QDir::setCurrent(cwdDir.path()));
+
+        EnvGuard pathGuard("PATH");
+        EnvGuard binGuard("VAULT_BIN");
+        qputenv("PATH", pathDir.path().toUtf8());
+        qunsetenv("VAULT_BIN");
+
+        ProcessVaultClient bareClient("custom-vault-cli");
+        QCOMPARE(bareClient.resolveBinary(), QFileInfo(pathBin).absoluteFilePath());
+
+        qputenv("VAULT_BIN", "custom-vault-cli");
+        ProcessVaultClient envClient;
+        QCOMPARE(envClient.resolveBinary(), QFileInfo(pathBin).absoluteFilePath());
+
+        // A bare name not on PATH must fail even if an executable with that name is in CWD.
+        qputenv("PATH", "");
+        QVERIFY(bareClient.resolveBinary().isEmpty());
+
+        // Reserved internal keys and '=' are rejected before launching the CLI.
+        ProcessVaultClient guardedClient(pathBin);
+        bool done = false;
+        VaultVoidResult res;
+        guardedClient.editItem("personal", QByteArray("pw"), "Item", "login",
+                               {{"__deleted__", "1"}}, [&](VaultVoidResult r) {
+                                   res = r;
+                                   done = true;
+                               });
+        QTRY_VERIFY(done);
+        QVERIFY(!res.ok);
+
+        done = false;
+        guardedClient.editItem("personal", QByteArray("pw"), "Item", "login",
+                               {{"work=email", "a@b.com"}}, [&](VaultVoidResult r) {
+                                   res = r;
+                                   done = true;
+                               });
+        QTRY_VERIFY(done);
+        QVERIFY(!res.ok);
+    }
+
+    void fakeClientClearsTotpWhenSecretCleared() {
+        auto *client = makeTestClient(this);
+        bool done = false;
+        VaultVoidResult editRes;
+        client->editItem("personal", QByteArray("open-sesame"), "Example Mail", "login",
+                         {{"username", "keep-totp@example.com"}}, [&](VaultVoidResult r) {
+                             editRes = r;
+                             done = true;
+                         });
+        QTRY_VERIFY(done);
+        QVERIFY(editRes.ok);
+
+        // Editing another field preserves the fixture TOTP.
+        done = false;
+        VaultResult<TotpInfo> otpRes;
+        client->getTotp("personal", QByteArray("open-sesame"), "Example Mail", [&](VaultResult<TotpInfo> r) {
+            otpRes = r;
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QVERIFY(otpRes.ok);
+        QCOMPARE(otpRes.value.code, QString("482910"));
+
+        // Clearing the totp field removes the derived OTP code.
+        done = false;
+        client->editItem("personal", QByteArray("open-sesame"), "Example Mail", "login",
+                         {{"totp", ""}}, [&](VaultVoidResult r) {
+                             editRes = r;
+                             done = true;
+                         });
+        QTRY_VERIFY(done);
+        QVERIFY(editRes.ok);
+
+        done = false;
+        client->getTotp("personal", QByteArray("open-sesame"), "Example Mail", [&](VaultResult<TotpInfo> r) {
+            otpRes = r;
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QVERIFY(!otpRes.ok);
     }
 
     void themeFallsBack() {
@@ -466,6 +581,15 @@ private slots:
         QCOMPARE(theme.background(), QColor("#fafafa"));
         QCOMPARE(theme.foreground(), QColor("#202020"));
         QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeHonorsExplicitLightModeWithoutCustomColors() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(writeFile(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"));
+
+        Theme theme(dir.path());
         QVERIFY(theme.light());
     }
 

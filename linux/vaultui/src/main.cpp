@@ -11,7 +11,10 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <cstdio>
+
 #if defined(__linux__)
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #endif
 
@@ -22,17 +25,24 @@
 
 namespace {
 
-void disableCoreDumps() {
+bool disableCoreDumps() {
 #if defined(__linux__)
     rlimit lim{0, 0};
-    setrlimit(RLIMIT_CORE, &lim);
+    if (setrlimit(RLIMIT_CORE, &lim) != 0)
+        return false;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+        return false;
 #endif
+    return true;
 }
 
 } // namespace
 
 int main(int argc, char *argv[]) {
-    disableCoreDumps();
+    if (!disableCoreDumps()) {
+        std::fprintf(stderr, "vaultui: refusing to start because core dumps could not be disabled\n");
+        return 1;
+    }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("vaultui");
@@ -102,9 +112,9 @@ int main(int argc, char *argv[]) {
         }
         const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS") ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS") : 1500;
         QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, shot] {
-            if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()))
-                window->grabWindow().save(shot);
-            QCoreApplication::quit();
+            auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+            const bool saved = window && window->grabWindow().save(shot);
+            QCoreApplication::exit(saved ? 0 : 1);
         });
     }
 

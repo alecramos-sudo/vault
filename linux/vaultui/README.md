@@ -37,9 +37,9 @@ Installing to `~/.local` places `vaultui`, its desktop entry, and its icon under
 To also build and run the optional real-CLI integration test against a locally built `vault` binary (using an isolated temporary directory and throwaway passphrase):
 
 ```bash
-cmake -S linux/vaultui -B linux/vaultui/build -DVAULT_BIN=/path/to/vault
-cmake --build linux/vaultui/build -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen ctest --test-dir linux/vaultui/build --output-on-failure
+cmake -S . -B build -DVAULT_BIN=/path/to/vault
+cmake --build build -j"$(nproc)"
+QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 ```
 
 ## Keyboard shortcuts

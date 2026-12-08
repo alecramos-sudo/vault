@@ -17,6 +17,16 @@ namespace {
 // I/O is well under a second normally; a stalled child must not hang forever).
 constexpr int kProcessTimeoutMs = 30000;
 
+QString resolveCandidate(const QString &candidate) {
+    if (candidate.isEmpty())
+        return {};
+    if (candidate.contains(QLatin1Char('/'))) {
+        const QFileInfo info(candidate);
+        return (info.isFile() && info.isExecutable()) ? info.absoluteFilePath() : QString();
+    }
+    return QStandardPaths::findExecutable(candidate);
+}
+
 } // namespace
 
 ProcessVaultClient::ProcessVaultClient(const QString &binaryPath, const QString &vaultHome,
@@ -25,10 +35,10 @@ ProcessVaultClient::ProcessVaultClient(const QString &binaryPath, const QString 
 
 QString ProcessVaultClient::resolveBinary() const {
     if (!m_binaryPath.isEmpty())
-        return QFileInfo(m_binaryPath).isExecutable() ? m_binaryPath : QString();
+        return resolveCandidate(m_binaryPath);
     const QString fromEnv = qEnvironmentVariable("VAULT_BIN");
     if (!fromEnv.isEmpty())
-        return QFileInfo(fromEnv).isExecutable() ? fromEnv : QString();
+        return resolveCandidate(fromEnv);
     return QStandardPaths::findExecutable("vault");
 }
 
@@ -40,7 +50,7 @@ bool ProcessVaultClient::containsLineBreak(const QString &text) {
     return text.contains(QLatin1Char('\n')) || text.contains(QLatin1Char('\r'));
 }
 
-TotpInfo ProcessVaultClient::parseOtp(const QJsonObject &obj) {
+TotpInfo ProcessVaultClient::parseOtp(const QJsonObject &obj, qint64 fetchedAtMs) {
     TotpInfo info;
     if (obj.isEmpty())
         return info;
@@ -49,6 +59,13 @@ TotpInfo ProcessVaultClient::parseOtp(const QJsonObject &obj) {
     info.period = obj.value("period").toInt(30);
     info.digits = obj.value("digits").toInt(6);
     info.algorithm = obj.value("algorithm").toString();
+    if (obj.contains("expiresAtMs") && obj.value("expiresAtMs").isDouble()) {
+        info.expiresAtMs = static_cast<qint64>(obj.value("expiresAtMs").toDouble(0));
+    } else if (obj.contains("expiresAt") && obj.value("expiresAt").isDouble()) {
+        const qint64 raw = static_cast<qint64>(obj.value("expiresAt").toDouble(0));
+        info.expiresAtMs = (raw > 0 && raw < 100000000000LL) ? raw * 1000 : raw;
+    }
+    info.fetchedAtMs = fetchedAtMs;
     info.valid = !info.code.isEmpty();
     return info;
 }
@@ -259,8 +276,9 @@ void ProcessVaultClient::getItem(const QString &vault, QByteArray passphrase, co
     QByteArray payload = std::move(passphrase);
     payload.append('\n');
 
+    const qint64 startedAtMs = VaultClock::monotonicNowMs();
     runCommand(vault, true, true, {"get", "--", title}, std::move(payload), false,
-               [cb = std::move(callback)](CommandOutcome outcome) {
+               [cb = std::move(callback), startedAtMs](CommandOutcome outcome) {
                    VaultResult<VaultItemDetail> result;
                    if (!outcome.ok) {
                        result.error = outcome.error;
@@ -283,7 +301,7 @@ void ProcessVaultClient::getItem(const QString &vault, QByteArray passphrase, co
                    }
 
                    if (outcome.object.value("otp").isObject())
-                       detail.otp = parseOtp(outcome.object.value("otp").toObject());
+                       detail.otp = parseOtp(outcome.object.value("otp").toObject(), startedAtMs);
 
                    result.ok = true;
                    result.value = std::move(detail);
@@ -306,15 +324,16 @@ void ProcessVaultClient::getTotp(const QString &vault, QByteArray passphrase, co
     QByteArray payload = std::move(passphrase);
     payload.append('\n');
 
+    const qint64 startedAtMs = VaultClock::monotonicNowMs();
     runCommand(vault, true, true, {"totp", "--", title}, std::move(payload), false,
-               [cb = std::move(callback)](CommandOutcome outcome) {
+               [cb = std::move(callback), startedAtMs](CommandOutcome outcome) {
                    VaultResult<TotpInfo> result;
                    if (!outcome.ok) {
                        result.error = outcome.error;
                        cb(std::move(result));
                        return;
                    }
-                   result.value = parseOtp(outcome.object);
+                   result.value = parseOtp(outcome.object, startedAtMs);
                    result.ok = result.value.valid;
                    if (!result.ok)
                        result.error = tr("No TOTP code returned.");
@@ -342,9 +361,17 @@ void ProcessVaultClient::addItem(const QString &vault, QByteArray passphrase, co
         return;
     }
     for (const auto &entry : fields) {
-        if (entry.first.isEmpty() || entry.first.contains(QLatin1Char('='))
-            || containsLineBreak(entry.first) || containsLineBreak(entry.second)) {
+        if (containsLineBreak(entry.first) || containsLineBreak(entry.second)) {
             failEarly(tr("Field names and values cannot contain line breaks."));
+            return;
+        }
+        if (entry.first.isEmpty() || entry.first.contains(QLatin1Char('='))) {
+            failEarly(tr("Field names cannot be empty or contain '='."));
+            return;
+        }
+        if (VaultFields::isReservedInternalKey(entry.first) || entry.first == QLatin1String("title")
+            || entry.first == QLatin1String("password")) {
+            failEarly(tr("Reserved internal field names cannot be edited."));
             return;
         }
     }
@@ -396,9 +423,16 @@ void ProcessVaultClient::editItem(const QString &vault, QByteArray passphrase, c
         return;
     }
     for (const auto &entry : fields) {
-        if (entry.first.isEmpty() || entry.first.contains(QLatin1Char('='))
-            || containsLineBreak(entry.first) || containsLineBreak(entry.second)) {
+        if (containsLineBreak(entry.first) || containsLineBreak(entry.second)) {
             failEarly(tr("Field names and values cannot contain line breaks."));
+            return;
+        }
+        if (entry.first.isEmpty() || entry.first.contains(QLatin1Char('='))) {
+            failEarly(tr("Field names cannot be empty or contain '='."));
+            return;
+        }
+        if (VaultFields::isReservedInternalKey(entry.first) || entry.first == QLatin1String("title")) {
+            failEarly(tr("Reserved internal field names cannot be edited."));
             return;
         }
     }

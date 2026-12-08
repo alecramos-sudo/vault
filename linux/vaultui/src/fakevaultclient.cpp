@@ -2,6 +2,7 @@
 #include "securebuffer.h"
 
 #include <QTimer>
+#include <algorithm>
 
 FakeVaultClient::FakeVaultClient(QObject *parent) : VaultClient(parent) {}
 
@@ -9,6 +10,11 @@ void FakeVaultClient::addVault(const QString &name, const QByteArray &passphrase
     if (!m_vaults.contains(name))
         m_vaultOrder << name;
     m_vaults[name].passphrase = passphrase;
+}
+
+void FakeVaultClient::removeVault(const QString &name) {
+    m_vaults.remove(name);
+    m_vaultOrder.removeAll(name);
 }
 
 void FakeVaultClient::seedItem(const QString &vault, const VaultItemDetail &detail) {
@@ -20,6 +26,19 @@ void FakeVaultClient::seedItem(const QString &vault, const VaultItemDetail &deta
         copy.itemType = "login";
     copy.fields.insert("title", copy.title);
     record.items.append(std::move(copy));
+}
+
+void FakeVaultClient::updateItemField(const QString &vault, const QString &title, const QString &key,
+                                      const QString &value) {
+    auto it = m_vaults.find(vault);
+    if (it == m_vaults.end())
+        return;
+    for (VaultItemDetail &item : it->items) {
+        if (item.title == title) {
+            item.fields.insert(key, value);
+            return;
+        }
+    }
 }
 
 void FakeVaultClient::setTotpOverride(const QString &vault, const QString &title, const TotpInfo &otp) {
@@ -140,11 +159,13 @@ void FakeVaultClient::listItems(const QString &vault, QByteArray passphrase,
 
 void FakeVaultClient::getItem(const QString &vault, QByteArray passphrase, const QString &title,
                               std::function<void(VaultResult<VaultItemDetail>)> callback) {
+    ++m_getItemCallCount;
     QString err;
     const bool authed = checkAuth(vault, passphrase, &err);
     SecureBuffer::wipe(passphrase);
+    const qint64 startedAtMs = VaultClock::monotonicNowMs();
 
-    dispatch([this, vault, title, authed, err, cb = std::move(callback)]() {
+    dispatch([this, vault, title, authed, err, startedAtMs, cb = std::move(callback)]() {
         VaultResult<VaultItemDetail> result;
         if (!authed) {
             result.error = err;
@@ -156,6 +177,8 @@ void FakeVaultClient::getItem(const QString &vault, QByteArray passphrase, const
             if (item.title == title) {
                 result.ok = true;
                 result.value = item;
+                if (result.value.otp.valid && result.value.otp.fetchedAtMs == 0)
+                    result.value.otp.fetchedAtMs = startedAtMs;
                 cb(std::move(result));
                 return;
             }
@@ -167,14 +190,21 @@ void FakeVaultClient::getItem(const QString &vault, QByteArray passphrase, const
 
 void FakeVaultClient::getTotp(const QString &vault, QByteArray passphrase, const QString &title,
                               std::function<void(VaultResult<TotpInfo>)> callback) {
+    ++m_getTotpCallCount;
     QString err;
     const bool authed = checkAuth(vault, passphrase, &err);
     SecureBuffer::wipe(passphrase);
+    const qint64 startedAtMs = VaultClock::monotonicNowMs();
 
-    dispatch([this, vault, title, authed, err, cb = std::move(callback)]() {
+    dispatch([this, vault, title, authed, err, startedAtMs, cb = std::move(callback)]() {
         VaultResult<TotpInfo> result;
         if (!authed) {
             result.error = err;
+            cb(std::move(result));
+            return;
+        }
+        if (!m_totpError.isEmpty()) {
+            result.error = m_totpError;
             cb(std::move(result));
             return;
         }
@@ -184,6 +214,8 @@ void FakeVaultClient::getTotp(const QString &vault, QByteArray passphrase, const
                 if (item.otp.valid) {
                     result.ok = true;
                     result.value = item.otp;
+                    if (result.value.fetchedAtMs == 0)
+                        result.value.fetchedAtMs = startedAtMs;
                 } else {
                     result.error = "item has no totp field";
                 }
@@ -211,6 +243,11 @@ void FakeVaultClient::addItem(const QString &vault, QByteArray passphrase, const
         if (!authed) {
             SecureBuffer::wipe(passwordText);
             cb({false, err});
+            return;
+        }
+        if (!m_addError.isEmpty()) {
+            SecureBuffer::wipe(passwordText);
+            cb({false, m_addError});
             return;
         }
         const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
@@ -244,6 +281,10 @@ void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, cons
             cb({false, err});
             return;
         }
+        if (!m_editError.isEmpty()) {
+            cb({false, m_editError});
+            return;
+        }
         const QString target = vault.isEmpty() && !m_vaultOrder.isEmpty() ? m_vaultOrder.first() : vault;
         for (VaultItemDetail &item : m_vaults[target].items) {
             if (item.title == title) {
@@ -256,8 +297,12 @@ void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, cons
                         item.fields.insert(entry.first, entry.second);
                     }
                 }
-                if (item.fields.contains("totp") && !item.fields.value("totp").isEmpty()) {
-                    if (!item.otp.valid)
+                const bool totpEdited = std::any_of(fields.cbegin(), fields.cend(),
+                                                    [](const auto &entry) { return entry.first == "totp"; });
+                if (totpEdited) {
+                    if (item.fields.value("totp").isEmpty())
+                        item.otp = {};
+                    else if (!item.otp.valid)
                         item.otp = {true, "654321", 30, 30, 6, "SHA1"};
                 }
                 cb({true, {}});

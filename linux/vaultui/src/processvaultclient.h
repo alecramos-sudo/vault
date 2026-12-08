@@ -52,7 +52,7 @@ private:
 
     static bool containsLineBreak(const QByteArray &data);
     static bool containsLineBreak(const QString &text);
-    static TotpInfo parseOtp(const QJsonObject &obj);
+    static TotpInfo parseOtp(const QJsonObject &obj, qint64 fetchedAtMs);
 
     QString m_binaryPath;
     QString m_vaultHome;

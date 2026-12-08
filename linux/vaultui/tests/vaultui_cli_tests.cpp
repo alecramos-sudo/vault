@@ -120,6 +120,17 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
         QVERIFY2(editRes.ok, qPrintable(editRes.error));
 
+        // read back edited item to verify persistence
+        done = false;
+        VaultResult<VaultItemDetail> afterEditRes;
+        client.getItem(vaultName, passphrase, "Sample Login", [&](VaultResult<VaultItemDetail> r) {
+            afterEditRes = std::move(r);
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QVERIFY2(afterEditRes.ok, qPrintable(afterEditRes.error));
+        QCOMPARE(afterEditRes.value.fields.value("username"), QString("updated@example.com"));
+
         // remove item
         done = false;
         VaultVoidResult rmRes;
@@ -129,6 +140,17 @@ private slots:
         });
         QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
         QVERIFY2(rmRes.ok, qPrintable(rmRes.error));
+
+        // list items again to verify removal persisted
+        done = false;
+        VaultResult<QList<VaultItemSummary>> afterRmRes;
+        client.listItems(vaultName, passphrase, [&](VaultResult<QList<VaultItemSummary>> r) {
+            afterRmRes = std::move(r);
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QVERIFY2(afterRmRes.ok, qPrintable(afterRmRes.error));
+        QVERIFY(afterRmRes.value.isEmpty());
     }
 };
 
