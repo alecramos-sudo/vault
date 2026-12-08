@@ -1759,6 +1759,217 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void windowDialogsIsolateStaleWritesAndAllowOrdinaryDoubleUnderscoreKeys() {
+        // editableFields is an invokable snapshot rather than a repeatedly-read Q_PROPERTY.
+        QCOMPARE(Backend::staticMetaObject.indexOfProperty("editableFields"), -1);
+        QVERIFY(Backend::staticMetaObject.indexOfMethod("editableFields()") >= 0);
+
+        class ControlledWriteClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            bool holdAdd = false;
+            bool holdEdit = false;
+            QList<std::function<void(bool, QString)>> heldAdds;
+            QList<std::function<void(bool, QString)>> heldEdits;
+
+            void addItem(const QString &vault, QByteArray passphrase, const QString &title,
+                         const QString &itemType, const QList<QPair<QString, QString>> &fields,
+                         QByteArray password, std::function<void(VaultVoidResult)> callback) override {
+                if (holdAdd) {
+                    holdAdd = false;
+                    heldAdds.append([this, vault, passphrase = std::move(passphrase), title, itemType, fields,
+                                     password = std::move(password),
+                                     cb = std::move(callback)](bool ok, const QString &err) mutable {
+                        if (!ok) {
+                            SecureBuffer::wipe(passphrase);
+                            SecureBuffer::wipe(password);
+                            cb({false, err});
+                            return;
+                        }
+                        FakeVaultClient::addItem(vault, std::move(passphrase), title, itemType, fields,
+                                                 std::move(password), std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::addItem(vault, std::move(passphrase), title, itemType, fields,
+                                         std::move(password), std::move(callback));
+            }
+
+            void editItem(const QString &vault, QByteArray passphrase, const QString &title,
+                          const QString &itemType, const QList<QPair<QString, QString>> &fields,
+                          std::function<void(VaultVoidResult)> callback) override {
+                if (holdEdit) {
+                    holdEdit = false;
+                    heldEdits.append([this, vault, passphrase = std::move(passphrase), title, itemType, fields,
+                                      cb = std::move(callback)](bool ok, const QString &err) mutable {
+                        if (!ok) {
+                            SecureBuffer::wipe(passphrase);
+                            cb({false, err});
+                            return;
+                        }
+                        FakeVaultClient::editItem(vault, std::move(passphrase), title, itemType, fields,
+                                                  std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::editItem(vault, std::move(passphrase), title, itemType, fields,
+                                          std::move(callback));
+            }
+        };
+
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = new ControlledWriteClient(this);
+        client->addVault("personal", "open-sesame");
+        VaultItemDetail seed;
+        seed.title = "Base Item";
+        seed.itemType = "login";
+        seed.fields = {{"username", "base@example.com"}};
+        client->seedItem("personal", seed);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        auto *addDialog = window->findChild<QObject *>("addDialog");
+        auto *addTitle = addDialog->findChild<QQuickItem *>("addTitleField");
+        auto *addUser = addDialog->findChild<QQuickItem *>("addUsernameField");
+        auto *addSubmit = addDialog->findChild<QQuickItem *>("addSubmitButton");
+        QVERIFY(addDialog && addTitle && addUser && addSubmit);
+
+        // 1. Submit Add draft 1, cancel while CLI is running, open draft 2.
+        // Late success from draft 1 must NOT close or clear draft 2.
+        QMetaObject::invokeMethod(addDialog, "open");
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        addTitle->setProperty("text", "First Draft");
+        addUser->setProperty("text", "first-user");
+        client->holdAdd = true;
+        QMetaObject::invokeMethod(addSubmit, "clicked");
+        QCOMPARE(client->heldAdds.size(), 1);
+
+        QMetaObject::invokeMethod(addDialog, "reject");
+        QTRY_VERIFY(!addDialog->property("opened").toBool());
+        QMetaObject::invokeMethod(addDialog, "open");
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        addTitle->setProperty("text", "Fresh Draft");
+        addUser->setProperty("text", "fresh-user");
+
+        auto finishAdd1 = client->heldAdds.takeFirst();
+        finishAdd1(true, {});
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(addDialog->property("opened").toBool());
+        QCOMPARE(addTitle->property("text").toString(), QString("Fresh Draft"));
+        QCOMPARE(addUser->property("text").toString(), QString("fresh-user"));
+        QVERIFY(addDialog->property("errorText").toString().isEmpty());
+
+        // 2. Late failure from a cancelled Add draft must NOT stamp its error onto a fresh draft.
+        client->holdAdd = true;
+        QMetaObject::invokeMethod(addSubmit, "clicked");
+        QCOMPARE(client->heldAdds.size(), 1);
+        QMetaObject::invokeMethod(addDialog, "reject");
+        QTRY_VERIFY(!addDialog->property("opened").toBool());
+        QMetaObject::invokeMethod(addDialog, "open");
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        addTitle->setProperty("text", "Third Draft");
+
+        auto failAdd2 = client->heldAdds.takeFirst();
+        failAdd2(false, "stale add failure");
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(addDialog->property("opened").toBool());
+        QCOMPARE(addTitle->property("text").toString(), QString("Third Draft"));
+        QVERIFY(addDialog->property("errorText").toString().isEmpty());
+
+        QMetaObject::invokeMethod(addDialog, "reject");
+        QTRY_VERIFY(!addDialog->property("opened").toBool());
+
+        // 3. Edit dialog: allow __custom__ while rejecting __type__/__deleted__,
+        // and ensure late edit results do not affect a reopened draft.
+        backend.selectItem("Base Item");
+        QTRY_COMPARE(backend.detailTitle(), QString("Base Item"));
+        QTRY_VERIFY(backend.detailReady());
+
+        auto *editDialog = window->findChild<QObject *>("editDialog");
+        auto *newKey = editDialog->findChild<QQuickItem *>("editNewKeyField");
+        auto *newVal = editDialog->findChild<QQuickItem *>("editNewValueField");
+        auto *addFieldBtn = editDialog->findChild<QQuickItem *>("editAddFieldButton");
+        auto *editSaveBtn = editDialog->findChild<QQuickItem *>("editSaveButton");
+        auto *editScroll = editDialog->findChild<QQuickItem *>("editFieldsScroll");
+        QVERIFY(editDialog && newKey && newVal && addFieldBtn && editSaveBtn && editScroll);
+
+        QMetaObject::invokeMethod(editDialog, "open");
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+
+        // __type__ is rejected inline; __custom__ is accepted.
+        newKey->setProperty("text", "__type__");
+        newVal->setProperty("text", "x");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(!editDialog->property("errorText").toString().isEmpty());
+
+        newKey->setProperty("text", "__custom__");
+        newVal->setProperty("text", "custom-val");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(editDialog->property("errorText").toString().isEmpty());
+
+        client->holdEdit = true;
+        QMetaObject::invokeMethod(editSaveBtn, "clicked");
+        QCOMPARE(client->heldEdits.size(), 1);
+
+        QMetaObject::invokeMethod(editDialog, "reject");
+        QTRY_VERIFY(!editDialog->property("opened").toBool());
+        QMetaObject::invokeMethod(editDialog, "open");
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        newKey->setProperty("text", "fresh_edit");
+        newVal->setProperty("text", "keep-draft");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+
+        auto finishEdit1 = client->heldEdits.takeFirst();
+        finishEdit1(true, {});
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(editDialog->property("opened").toBool());
+        QVERIFY(editDialog->property("errorText").toString().isEmpty());
+        auto *freshEditInput = item(editScroll, "editFieldInput_fresh_edit");
+        QVERIFY(freshEditInput);
+        QCOMPARE(freshEditInput->property("text").toString(), QString("keep-draft"));
+
+        // Lock remains available while a write is pending.
+        client->holdEdit = true;
+        QMetaObject::invokeMethod(editSaveBtn, "clicked");
+        QCOMPARE(client->heldEdits.size(), 1);
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(!backend.unlocked());
+        QTRY_VERIFY(!editDialog->property("opened").toBool());
+        auto finishLockedEdit = client->heldEdits.takeFirst();
+        finishLockedEdit(false, "ignored after lock");
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(VaultTests)

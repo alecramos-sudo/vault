@@ -861,10 +861,10 @@ void Backend::copyField(const QString &key) {
 
 void Backend::addItem(const QString &title, const QString &itemType, const QString &username,
                       const QString &password, const QString &totp, const QString &url,
-                      const QString &notes) {
-    auto fail = [this](const QString &msg) {
+                      const QString &notes, int requestId) {
+    auto fail = [this, requestId](const QString &msg) {
         setError(msg);
-        emit addFailed(msg);
+        emit addFailed(msg, requestId);
     };
 
     const QString trimmedTitle = title.trimmed();
@@ -903,13 +903,13 @@ void Backend::addItem(const QString &title, const QString &itemType, const QStri
     QPointer<Backend> self(this);
     m_client->addItem(m_selectedVault, m_passphrase, trimmedTitle, itemType.isEmpty() ? "login" : itemType,
                       fields, std::move(pwBytes),
-                      [self, gen, trimmedTitle](VaultVoidResult result) {
+                      [self, gen, trimmedTitle, requestId](VaultVoidResult result) {
                           if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
                               return;
                           self->setBusy(false);
                           if (!result.ok) {
                               self->setError(result.error);
-                              emit self->addFailed(result.error);
+                              emit self->addFailed(result.error, requestId);
                               return;
                           }
                           self->m_selectedItemId.clear();
@@ -917,16 +917,16 @@ void Backend::addItem(const QString &title, const QString &itemType, const QStri
                           emit self->selectedTitleChanged();
                           self->setStatus(StatusKind::ItemAdded, trimmedTitle);
                           emit self->itemSaved(trimmedTitle);
-                          emit self->addSucceeded(trimmedTitle);
+                          emit self->addSucceeded(trimmedTitle, requestId);
                           self->refresh();
                       });
 }
 
 void Backend::editItem(const QString &title, const QString &itemType, const QVariantList &fields,
-                       const QString &newPassword) {
-    auto fail = [this](const QString &msg) {
+                       const QString &newPassword, int requestId) {
+    auto fail = [this, requestId](const QString &msg) {
         setError(msg);
-        emit editFailed(msg);
+        emit editFailed(msg, requestId);
     };
 
     if (!m_unlocked || title.isEmpty())
@@ -984,7 +984,7 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
                                       : QString();
 
     if (pairs.isEmpty() && effectiveType.isEmpty()) {
-        emit editSucceeded(title);
+        emit editSucceeded(title, requestId);
         return;
     }
 
@@ -995,18 +995,18 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
     const quint64 gen = m_sessionGeneration;
     QPointer<Backend> self(this);
     m_client->editItem(m_selectedVault, m_passphrase, title, effectiveType, pairs,
-                       [self, gen, title](VaultVoidResult result) {
+                       [self, gen, title, requestId](VaultVoidResult result) {
                            if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
                                return;
                            self->setBusy(false);
                            if (!result.ok) {
                                self->setError(result.error);
-                               emit self->editFailed(result.error);
+                               emit self->editFailed(result.error, requestId);
                                return;
                            }
                            self->setStatus(StatusKind::ItemSaved, title);
                            emit self->itemSaved(title);
-                           emit self->editSucceeded(title);
+                           emit self->editSucceeded(title, requestId);
                            self->refresh();
                        });
 }

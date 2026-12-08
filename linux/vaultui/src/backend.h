@@ -38,7 +38,6 @@ class Backend : public QObject {
     Q_PROPERTY(QString detailItemType READ detailItemType NOTIFY detailChanged)
     Q_PROPERTY(QString detailUsername READ detailUsername NOTIFY detailChanged)
     Q_PROPERTY(QVariantList detailFields READ detailFields NOTIFY detailChanged)
-    Q_PROPERTY(QVariantList editableFields READ editableFields NOTIFY detailChanged)
     Q_PROPERTY(QStringList detailPasswords READ detailPasswords NOTIFY detailChanged)
     Q_PROPERTY(bool passwordRevealed READ passwordRevealed NOTIFY passwordRevealedChanged)
     Q_PROPERTY(bool hasTotp READ hasTotp NOTIFY totpChanged)
@@ -80,7 +79,7 @@ public:
     QString detailItemType() const { return m_detailItemType; }
     QString detailUsername() const;
     QVariantList detailFields() const;
-    QVariantList editableFields() const;
+    Q_INVOKABLE QVariantList editableFields() const;
     QStringList detailPasswords() const;
     bool passwordRevealed() const { return m_passwordRevealed; }
     bool hasTotp() const { return m_hasTotp; }
@@ -117,9 +116,9 @@ public:
 
     Q_INVOKABLE void addItem(const QString &title, const QString &itemType, const QString &username,
                              const QString &password, const QString &totp, const QString &url,
-                             const QString &notes);
+                             const QString &notes, int requestId = 0);
     Q_INVOKABLE void editItem(const QString &title, const QString &itemType, const QVariantList &fields,
-                              const QString &newPassword);
+                              const QString &newPassword, int requestId = 0);
     Q_INVOKABLE void removeItem(const QString &title);
 
     Q_INVOKABLE void noteActivity();
@@ -144,10 +143,10 @@ signals:
     void totpChanged();
     void clipboardPendingChanged();
     void itemSaved(const QString &title);
-    void addSucceeded(const QString &title);
-    void addFailed(const QString &error);
-    void editSucceeded(const QString &title);
-    void editFailed(const QString &error);
+    void addSucceeded(const QString &title, int requestId = 0);
+    void addFailed(const QString &error, int requestId = 0);
+    void editSucceeded(const QString &title, int requestId = 0);
+    void editFailed(const QString &error, int requestId = 0);
 
 private:
     enum class StatusKind {

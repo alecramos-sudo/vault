@@ -21,6 +21,12 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool dialogOpen: addDialog.opened || editDialog.opened || deleteDialog.opened || help.opened
     readonly property var itemTypes: ["login", "note", "card", "identity"]
+    property int nextWriteRequestId: 0
+
+    function allocateWriteRequestId() {
+        win.nextWriteRequestId += 1
+        return win.nextWriteRequestId
+    }
 
     onActiveChanged: backend.setWindowActive(active)
 
@@ -91,26 +97,30 @@ ApplicationWindow {
             if (idx >= 0)
                 itemList.positionViewAtIndex(idx, ListView.Contain)
         }
-        function onAddSucceeded() {
-            if (addDialog.opened) {
+        function onAddSucceeded(title, requestId) {
+            if (addDialog.opened && addDialog.activeRequestId > 0 && requestId === addDialog.activeRequestId) {
+                addDialog.activeRequestId = 0
                 addDialog.submitting = false
                 addDialog.accept()
             }
         }
-        function onAddFailed(error) {
-            if (addDialog.opened) {
+        function onAddFailed(error, requestId) {
+            if (addDialog.opened && addDialog.activeRequestId > 0 && requestId === addDialog.activeRequestId) {
+                addDialog.activeRequestId = 0
                 addDialog.submitting = false
                 addDialog.errorText = error
             }
         }
-        function onEditSucceeded() {
-            if (editDialog.opened) {
+        function onEditSucceeded(title, requestId) {
+            if (editDialog.opened && editDialog.activeRequestId > 0 && requestId === editDialog.activeRequestId) {
+                editDialog.activeRequestId = 0
                 editDialog.submitting = false
                 editDialog.accept()
             }
         }
-        function onEditFailed(error) {
-            if (editDialog.opened) {
+        function onEditFailed(error, requestId) {
+            if (editDialog.opened && editDialog.activeRequestId > 0 && requestId === editDialog.activeRequestId) {
+                editDialog.activeRequestId = 0
                 editDialog.submitting = false
                 editDialog.errorText = error
             }
@@ -850,6 +860,7 @@ ApplicationWindow {
 
         property string errorText: ""
         property bool submitting: false
+        property int activeRequestId: 0
 
         function resetFields() {
             addTitleField.text = ""
@@ -861,6 +872,7 @@ ApplicationWindow {
             addNotesField.text = ""
             addDialog.errorText = ""
             addDialog.submitting = false
+            addDialog.activeRequestId = 0
         }
 
         onOpened: {
@@ -992,11 +1004,13 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     onClicked: {
                         addDialog.errorText = ""
+                        const reqId = win.allocateWriteRequestId()
+                        addDialog.activeRequestId = reqId
                         addDialog.submitting = true
                         const chosenType = win.itemTypes[addTypeCombo.currentIndex] || "login"
                         backend.addItem(addTitleField.text, chosenType, addUsernameField.text,
                                         addPasswordField.text, addTotpField.text, addUrlField.text,
-                                        addNotesField.text)
+                                        addNotesField.text, reqId)
                     }
                     contentItem: Label {
                         text: addSubmitButton.text
@@ -1044,6 +1058,7 @@ ApplicationWindow {
         property string originalItemType: ""
         property string errorText: ""
         property bool submitting: false
+        property int activeRequestId: 0
 
         function isReservedFieldKey(key) {
             return key === "title" || key === "password" || key === "__deleted__"
@@ -1060,9 +1075,11 @@ ApplicationWindow {
             editDialog.originalItemType = backend.detailItemType
             editDialog.errorText = ""
             editDialog.submitting = false
+            editDialog.activeRequestId = 0
             editRowsModel.clear()
-            for (let i = 0; i < backend.editableFields.length; ++i) {
-                const f = backend.editableFields[i]
+            const fields = backend.editableFields()
+            for (let i = 0; i < fields.length; ++i) {
+                const f = fields[i]
                 editRowsModel.append({ fieldKey: f.key, fieldValue: f.value, originalValue: f.value, isNew: false })
             }
             const typeIdx = win.itemTypes.indexOf(editDialog.originalItemType)
@@ -1079,6 +1096,7 @@ ApplicationWindow {
             editDialog.originalItemType = ""
             editDialog.errorText = ""
             editDialog.submitting = false
+            editDialog.activeRequestId = 0
             editNewPasswordField.text = ""
             editNewKeyField.text = ""
             editNewValueField.text = ""
@@ -1261,8 +1279,10 @@ ApplicationWindow {
                         }
                         const chosenType = win.itemTypes[editTypeCombo.currentIndex] || editDialog.originalItemType
                         const typeUpdate = chosenType !== editDialog.originalItemType ? chosenType : ""
+                        const reqId = win.allocateWriteRequestId()
+                        editDialog.activeRequestId = reqId
                         editDialog.submitting = true
-                        backend.editItem(editDialog.targetTitle, typeUpdate, out, editNewPasswordField.text)
+                        backend.editItem(editDialog.targetTitle, typeUpdate, out, editNewPasswordField.text, reqId)
                     }
                     contentItem: Label {
                         text: editSaveButton.text
