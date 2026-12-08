@@ -9,7 +9,12 @@
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QTimer>
+#include <cmath>
 #include <memory>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -25,6 +30,19 @@ QString resolveCandidate(const QString &candidate) {
         return (info.isFile() && info.isExecutable()) ? info.absoluteFilePath() : QString();
     }
     return QStandardPaths::findExecutable(candidate);
+}
+
+bool parsePositiveInt64(const QJsonValue &val, qint64 *out) {
+    if (!val.isDouble())
+        return false;
+    const double d = val.toDouble();
+    // 2^63 is the first double outside signed 64-bit integer range; every finite
+    // integral double in [1.0, 2^63) converts to qint64 without UB.
+    constexpr double kInt64UpperExclusive = 9223372036854775808.0;
+    if (!std::isfinite(d) || std::trunc(d) != d || d < 1.0 || d >= kInt64UpperExclusive)
+        return false;
+    *out = static_cast<qint64>(d);
+    return true;
 }
 
 } // namespace
@@ -59,11 +77,11 @@ TotpInfo ProcessVaultClient::parseOtp(const QJsonObject &obj, qint64 fetchedAtMs
     info.period = obj.value("period").toInt(30);
     info.digits = obj.value("digits").toInt(6);
     info.algorithm = obj.value("algorithm").toString();
-    if (obj.contains("expiresAtMs") && obj.value("expiresAtMs").isDouble()) {
-        info.expiresAtMs = static_cast<qint64>(obj.value("expiresAtMs").toDouble(0));
-    } else if (obj.contains("expiresAt") && obj.value("expiresAt").isDouble()) {
-        const qint64 raw = static_cast<qint64>(obj.value("expiresAt").toDouble(0));
-        info.expiresAtMs = (raw > 0 && raw < 100000000000LL) ? raw * 1000 : raw;
+    qint64 absExpiry = 0;
+    if (parsePositiveInt64(obj.value("expiresAtMs"), &absExpiry)) {
+        info.expiresAtMs = absExpiry;
+    } else if (parsePositiveInt64(obj.value("expiresAt"), &absExpiry)) {
+        info.expiresAtMs = (absExpiry < 100000000000LL) ? absExpiry * 1000 : absExpiry;
     }
     info.fetchedAtMs = fetchedAtMs;
     info.valid = !info.code.isEmpty();
@@ -104,6 +122,12 @@ void ProcessVaultClient::runCommand(const QString &vault, bool includeVaultSelec
     if (!m_vaultHome.isEmpty())
         env.insert("VAULT_HOME", m_vaultHome);
     proc->setProcessEnvironment(env);
+#if defined(__linux__)
+    proc->setChildProcessModifier([] {
+        rlimit lim{0, 0};
+        setrlimit(RLIMIT_CORE, &lim);
+    });
+#endif
 
     auto payload = std::make_shared<QByteArray>(std::move(stdinPayload));
     auto done = std::make_shared<bool>(false);

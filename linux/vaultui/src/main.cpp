@@ -93,7 +93,10 @@ int main(int argc, char *argv[]) {
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
     // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
     // save it once it has settled, and quit.
+    bool screenshotMode = false;
+    bool screenshotSaved = false;
     if (const QString shot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT"); !shot.isEmpty()) {
+        screenshotMode = true;
         const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); window && size.size() == 2)
             window->resize(size[0].toInt(), size[1].toInt());
@@ -111,12 +114,15 @@ int main(int argc, char *argv[]) {
             });
         }
         const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS") ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS") : 1500;
-        QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, shot] {
+        QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, shot, &screenshotSaved] {
             auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
-            const bool saved = window && window->grabWindow().save(shot);
-            QCoreApplication::exit(saved ? 0 : 1);
+            screenshotSaved = window && window->grabWindow().save(shot);
+            QCoreApplication::exit(screenshotSaved ? 0 : 1);
         });
     }
 
-    return app.exec();
+    const int rc = app.exec();
+    if (screenshotMode && !screenshotSaved)
+        return 1;
+    return rc;
 }

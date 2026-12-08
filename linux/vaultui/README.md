@@ -21,7 +21,7 @@ Vault creation, relay configuration, sharing, and device enrollment are handled 
 ## Requirements
 
 - The `vault` CLI binary built from this repository, available on `PATH` or pointed to by `VAULT_BIN`
-- Build dependencies: `cmake`, a C++17 compiler, and Qt 6 (`qt6-base`, `qt6-declarative`, `qt6-svg`, `qt6-wayland`)
+- Build dependencies: `cmake`, a C++17 compiler, and Qt 6.5 or later (`qt6-base`, `qt6-declarative`, `qt6-svg`, `qt6-wayland`)
 
 ## Build, test, and install
 
@@ -39,7 +39,7 @@ To also build and run the optional real-CLI integration test against a locally b
 ```bash
 cmake -S . -B build -DVAULT_BIN=/path/to/vault
 cmake --build build -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
+QT_QPA_PLATFORM=offscreen ctest --test-dir build -R vaultui_cli_tests --no-tests=error --output-on-failure
 ```
 
 ## Keyboard shortcuts

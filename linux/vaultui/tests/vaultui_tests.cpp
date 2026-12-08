@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -836,6 +837,99 @@ private slots:
                                });
         QTRY_VERIFY(done);
         QVERIFY(!res.ok);
+    }
+
+    void processClientValidatesAbsoluteExpiryAndDisablesChildCoreDumps() {
+        QTemporaryDir dir;
+        const QString fakeBin = dir.filePath("fake-vault-otp");
+        const QString responseFile = dir.filePath("response.json");
+        const QString limitsFile = dir.filePath("limits.txt");
+
+        const QByteArray script =
+            "#!/bin/bash\n"
+            "cat >/dev/null\n"
+            "printf '%s|%s\\n' \"$(ulimit -Sc)\" \"$(ulimit -Hc)\" > '" + limitsFile.toUtf8() + "'\n"
+            "cat '" + responseFile.toUtf8() + "'\n";
+        QVERIFY(writeFile(fakeBin, script));
+        QFile::setPermissions(fakeBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        ProcessVaultClient client(fakeBin);
+        auto runOtp = [&](const QByteArray &json, VaultResult<TotpInfo> *out) {
+            QVERIFY(writeFile(responseFile, json));
+            bool done = false;
+            VaultResult<TotpInfo> res;
+            client.getTotp("personal", QByteArray("pw"), "Item", [&](VaultResult<TotpInfo> r) {
+                res = std::move(r);
+                done = true;
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
+            *out = std::move(res);
+        };
+
+        // Out-of-range, non-integral, and negative absolute expiry values are rejected,
+        // preserving the relative expiresIn fallback.
+        for (const QByteArray &badPayload : {
+                 QByteArray(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAtMs":1e20})"),
+                 QByteArray(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAtMs":1700000000.5})"),
+                 QByteArray(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAtMs":-5})"),
+                 QByteArray(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAt":1e20})"),
+                 QByteArray(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAt":1700000000.25})"),
+             }) {
+            VaultResult<TotpInfo> res;
+            runOtp(badPayload, &res);
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.value.expiresAtMs, 0);
+            QCOMPARE(res.value.expiresIn, 20);
+        }
+
+        // Valid epoch ms and epoch seconds are preserved.
+        VaultResult<TotpInfo> msRes;
+        runOtp(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAtMs":1700000030000})", &msRes);
+        QVERIFY2(msRes.ok, qPrintable(msRes.error));
+        QCOMPARE(msRes.value.expiresAtMs, 1700000030000LL);
+
+        VaultResult<TotpInfo> secRes;
+        runOtp(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAt":1700000030})", &secRes);
+        QVERIFY2(secRes.ok, qPrintable(secRes.error));
+        QCOMPARE(secRes.value.expiresAtMs, 1700000030000LL);
+
+        // Invalid expiresAtMs falls back to a valid expiresAt when present.
+        VaultResult<TotpInfo> fallbackRes;
+        runOtp(R"({"ok":true,"code":"123456","expiresIn":20,"expiresAtMs":1e20,"expiresAt":1700000045})",
+               &fallbackRes);
+        QVERIFY2(fallbackRes.ok, qPrintable(fallbackRes.error));
+        QCOMPARE(fallbackRes.value.expiresAtMs, 1700000045000LL);
+
+#if defined(__linux__)
+        // Child CLI process inherits/receives RLIMIT_CORE = 0.
+        QFile limFile(limitsFile);
+        QVERIFY(limFile.open(QIODevice::ReadOnly));
+        QCOMPARE(limFile.readAll().trimmed(), QByteArray("0|0"));
+#endif
+    }
+
+    void screenshotModeFailsIfShortcutQuitsBeforeCapture() {
+#ifdef VAULTUI_APP_BIN
+        const QString appBin = QString::fromUtf8(VAULTUI_APP_BIN);
+        QVERIFY2(QFile::exists(appBin), qPrintable("Missing app binary: " + appBin));
+
+        QTemporaryDir dir;
+        const QString shotPath = dir.filePath("shot.png");
+
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+        env.insert("OMARCHY_LOOK_SCREENSHOT", shotPath);
+        env.insert("OMARCHY_LOOK_KEYS", "Ctrl+Q");
+        env.insert("OMARCHY_LOOK_DELAY_MS", "300");
+        proc.setProcessEnvironment(env);
+        proc.start(appBin, {"--demo"});
+        QVERIFY(proc.waitForStarted(5000));
+        QVERIFY(proc.waitForFinished(10000));
+        QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+        QVERIFY(proc.exitCode() != 0);
+        QVERIFY(!QFile::exists(shotPath));
+#endif
     }
 
     void fakeClientClearsTotpWhenSecretCleared() {
