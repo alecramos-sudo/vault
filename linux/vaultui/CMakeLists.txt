@@ -43,6 +43,17 @@ if(VAULT_BIN AND EXISTS "${VAULT_BIN}")
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;VAULT_BIN=${VAULT_BIN}")
 endif()
 
+# Optional test-only offscreen UI capture against the real vault CLI.
+# Registered only when VAULTUI_CAPTURE_DIR is set (alongside VAULT_BIN).
+set(VAULTUI_CAPTURE_DIR "$ENV{VAULTUI_CAPTURE_DIR}" CACHE PATH "Directory for offscreen capture frames")
+if(VAULT_BIN AND EXISTS "${VAULT_BIN}" AND NOT "${VAULTUI_CAPTURE_DIR}" STREQUAL "")
+  add_executable(vaultui_capture_test tests/vaultui_capture_test.cpp src/resources.qrc)
+  target_link_libraries(vaultui_capture_test PRIVATE vaultui_core Qt6::Test)
+  add_test(NAME vaultui_capture_test COMMAND vaultui_capture_test)
+  set_tests_properties(vaultui_capture_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;VAULT_BIN=${VAULT_BIN};VAULTUI_CAPTURE_DIR=${VAULTUI_CAPTURE_DIR}")
+endif()
+
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
