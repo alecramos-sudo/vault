@@ -1441,6 +1441,30 @@ private slots:
         QVERIFY(theme.light());
     }
 
+    void themeReadsShellTextScaleAndDerivedColors() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(writeFile(dir.path() + "/theme/colors.toml", "mode = \"dark\"\n"
+                                                             "background = \"#1a1b26\"\n"
+                                                             "dark_background = \"#13141c\"\n"
+                                                             "foreground = \"#a9b1d6\"\n"
+                                                             "bright_foreground = \"#c0caf5\"\n"
+                                                             "red = \"#f7768e\"\n"));
+        QVERIFY(writeFile(dir.path() + "/theme/shell.toml", "[font]\nbase-size = 15\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.darkBackground(), QColor("#13141c"));
+        QCOMPARE(theme.brightForeground(), QColor("#c0caf5"));
+        QVERIFY(theme.secondaryForeground() != theme.background());
+        QVERIFY(theme.secondaryForeground() != theme.foreground());
+        QVERIFY(!theme.fontFamily().isEmpty());
+        QCOMPARE(theme.textScale(), 1.25);
+
+        // User override beside the theme directory wins over theme's shell.toml.
+        QVERIFY(writeFile(dir.path() + "/shell.toml", "[font]\nbase-size = 18 # larger\n"));
+        QTRY_COMPARE(theme.textScale(), 1.5);
+    }
+
     void themeAsksHyprlandAgainOnlyWhenItReloads() {
         QTemporaryDir dir, hypr;
         const QString command = fakeHyprctl(hypr.path());

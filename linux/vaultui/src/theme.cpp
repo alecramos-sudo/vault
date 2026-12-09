@@ -1,13 +1,15 @@
-// Theme watching follows Omacut (MIT, David Heinemeier Hansson).
+// Theme watching follows Omacut, Folio, and Plain (MIT, David Heinemeier Hansson).
 #include "theme.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -15,10 +17,12 @@ namespace {
 // Without Omarchy: a dark surface and Omarchy's fallback yellow.
 const QHash<QString, QColor> &fallbackColors() {
     static const QHash<QString, QColor> colors{
-        {"accent", QColor("#FFD60A")},  {"background", QColor("#0e0e10")}, {"foreground", QColor("#e6e6e9")},
-        {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},    {"red", QColor("#f7768e")},
-        {"green", QColor("#9ece6a")},   {"yellow", QColor("#e0af68")},     {"orange", QColor("#ff9e64")},
-        {"blue", QColor("#7aa2f7")},    {"magenta", QColor("#bb9af7")},    {"cyan", QColor("#7dcfff")},
+        {"accent", QColor("#FFD60A")},  {"background", QColor("#0e0e10")}, {"dark_background", QColor("#0a0a0c")},
+        {"lighter_background", QColor("#1a1a1f")}, {"foreground", QColor("#e6e6e9")},
+        {"bright_foreground", QColor("#f4f4f6")}, {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},
+        {"red", QColor("#f7768e")},     {"green", QColor("#9ece6a")},     {"yellow", QColor("#e0af68")},
+        {"orange", QColor("#ff9e64")},  {"blue", QColor("#7aa2f7")},      {"magenta", QColor("#bb9af7")},
+        {"cyan", QColor("#7dcfff")},
     };
     return colors;
 }
@@ -41,11 +45,26 @@ double luminance(const QColor &c) {
     return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
 }
 
+QColor mixColors(const QColor &a, const QColor &b, double t) {
+    return QColor::fromRgbF(a.redF() * (1.0 - t) + b.redF() * t,
+                            a.greenF() * (1.0 - t) + b.greenF() * t,
+                            a.blueF() * (1.0 - t) + b.blueF() * t);
+}
+
+constexpr qreal kShellDefaultPixels = 12.0;
+constexpr qreal kMinTextScale = 0.75;
+constexpr qreal kMaxTextScale = 2.0;
+
 } // namespace
 
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &hyprlandEvents)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory),
+      m_shellConfig(directory.isEmpty() ? QDir::homePath() + "/.config/omarchy/shell.toml"
+                                        : directory + "/shell.toml") {
+    const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    m_fontFamily = fixed.family().isEmpty() ? QStringLiteral("monospace") : fixed.family();
+
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
@@ -166,9 +185,32 @@ Theme::Palette Theme::readThemeColors(const QString &path) {
     return palette;
 }
 
+// `base-size` under `[font]` in a shell.toml, or 0 when unset.
+int Theme::readBaseSize(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return 0;
+    bool inFont = false;
+    static const QRegularExpression section(R"re(^\s*\[([^\]]*)\])re");
+    static const QRegularExpression baseSize(R"re(^\s*base-size\s*=\s*([0-9]+))re");
+    for (QString line : QString::fromUtf8(file.readAll()).split('\n')) {
+        if (const qsizetype comment = line.indexOf('#'); comment >= 0)
+            line.truncate(comment);
+        if (const auto match = section.match(line); match.hasMatch())
+            inFont = match.captured(1).trimmed() == "font";
+        else if (const auto match = baseSize.match(line); inFont && match.hasMatch())
+            return match.captured(1).toInt();
+    }
+    return 0;
+}
+
 QColor Theme::color(const QString &key) const {
     if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
         return *it;
+    if (key.endsWith("background") && m_colors.contains("background"))
+        return m_colors.value("background");
+    if (key.endsWith("foreground") && m_colors.contains("foreground"))
+        return m_colors.value("foreground");
     return fallbackColors().value(key, fallbackColors().value("foreground"));
 }
 
@@ -186,6 +228,37 @@ QColor Theme::accentForeground() const {
     return luminance(accent()) > .179 ? QColor("black") : QColor("white");
 }
 
+QColor Theme::redForeground() const {
+    return luminance(red()) > .179 ? QColor("black") : QColor("white");
+}
+
+QColor Theme::darkBackground() const {
+    if (const auto it = m_colors.constFind("dark_background"); it != m_colors.constEnd())
+        return *it;
+    const QColor bg = background();
+    return m_light ? bg.darker(104) : bg.darker(118);
+}
+
+QColor Theme::lighterBackground() const {
+    const QColor bg = background();
+    const QColor lighter = color("lighter_background");
+    if (qAbs(luminance(lighter) - luminance(bg)) > 0.004)
+        return lighter;
+    return mixColors(bg, foreground(), 0.08);
+}
+
+QColor Theme::brightForeground() const {
+    if (const auto it = m_colors.constFind("bright_foreground"); it != m_colors.constEnd())
+        return *it;
+    return foreground();
+}
+
+// Themes' own dim foregrounds are often too faint for small labels, so derive
+// a secondary ink by mixing foreground toward background (Folio/Plain rule).
+QColor Theme::secondaryForeground() const {
+    return mixColors(background(), foreground(), 0.68);
+}
+
 void Theme::reload() {
     const auto paths = m_watcher.files() + m_watcher.directories();
     if (!paths.isEmpty())
@@ -197,18 +270,30 @@ void Theme::reload() {
     QString ancestor = m_directory;
     while (!QFileInfo::exists(ancestor) && ancestor != "/")
         ancestor = QFileInfo(ancestor).absolutePath();
+    QString shellAncestor = QFileInfo(m_shellConfig).absolutePath();
+    while (!QFileInfo::exists(shellAncestor) && shellAncestor != "/")
+        shellAncestor = QFileInfo(shellAncestor).absolutePath();
     QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
+                           m_directory + "/theme", m_directory + "/theme/colors.toml",
+                           m_directory + "/theme/shell.toml", shellAncestor, m_shellConfig};
     candidates.removeDuplicates();
     for (const auto &path : candidates)
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
+    int baseSize = readBaseSize(m_shellConfig);
+    if (baseSize <= 0)
+        baseSize = readBaseSize(m_directory + "/theme/shell.toml");
+    const qreal scale = baseSize > 0
+        ? std::clamp(static_cast<qreal>(baseSize) / kShellDefaultPixels, kMinTextScale, kMaxTextScale)
+        : 1.0;
+
     const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
     const bool light = palette.light;
-    if (palette.colors != m_colors || light != m_light) {
+    if (palette.colors != m_colors || light != m_light || !qFuzzyCompare(scale, m_textScale)) {
         m_colors = palette.colors;
         m_light = light;
+        m_textScale = scale;
         emit changed();
     }
 }
