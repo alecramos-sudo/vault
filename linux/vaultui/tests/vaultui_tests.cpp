@@ -2562,6 +2562,139 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void windowRevealTotpWithoutPasswordAndRejectDuplicateEditKey() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = new FakeVaultClient(this);
+        client->addVault("personal", "open-sesame");
+
+        VaultItemDetail totpOnly;
+        totpOnly.title = "TOTP Only";
+        totpOnly.itemType = "login";
+        totpOnly.fields = {
+            {"username", "seed-user"},
+            {"totp", "JBSWY3DPEHPK3PXP"},
+        };
+        totpOnly.otp = {true, "482910", 25, 30, 6, "SHA1"};
+        client->seedItem("personal", totpOnly);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QVERIFY(backend.detailPasswords().isEmpty());
+
+        // 1. TOTP seed is masked by default and can be revealed via button or Ctrl+R without a password.
+        auto totpText = [&]() -> QString {
+            auto *label = item(window->contentItem(), "detailFieldValue_totp");
+            return label ? label->property("text").toString() : QString();
+        };
+        auto *revealTotpBtn = item(window->contentItem(), "revealFieldButton_totp");
+        QVERIFY(revealTotpBtn);
+        QVERIFY(revealTotpBtn->isVisible());
+        QVERIFY(revealTotpBtn->isEnabled());
+        QCOMPARE(revealTotpBtn->property("keyHint").toString(), QString("Ctrl+R"));
+        QCOMPARE(totpText(), QString("••••••••••"));
+
+        QMetaObject::invokeMethod(revealTotpBtn, "clicked");
+        QTRY_COMPARE(totpText(), QString("JBSWY3DPEHPK3PXP"));
+
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(totpText(), QString("••••••••••"));
+
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(totpText(), QString("JBSWY3DPEHPK3PXP"));
+
+        // 2. Backend::editItem rejects duplicate keys directly as defense-in-depth.
+        QSignalSpy editFailSpy(&backend, &Backend::editFailed);
+        backend.editItem("TOTP Only", "login",
+                         {QVariantMap{{"key", "username"}, {"value", "C"}, {"originalValue", "seed-user"}, {"isNew", false}},
+                          QVariantMap{{"key", " username "}, {"value", "B"}, {"originalValue", ""}, {"isNew", true}}},
+                         "", 42);
+        QCOMPARE(editFailSpy.count(), 1);
+        QCOMPARE(backend.detailUsername(), QString("seed-user"));
+
+        // 3. Edit dialog rejects duplicate draft keys (trimmed), directs focus to the existing row,
+        //    preserves the edit on Save, and still allows distinct keys.
+        auto *editDialog = window->findChild<QObject *>("editDialog");
+        auto *editScroll = editDialog->findChild<QQuickItem *>("editFieldsScroll");
+        auto *newKey = editDialog->findChild<QQuickItem *>("editNewKeyField");
+        auto *newVal = editDialog->findChild<QQuickItem *>("editNewValueField");
+        auto *addFieldBtn = editDialog->findChild<QQuickItem *>("editAddFieldButton");
+        auto *editSaveBtn = editDialog->findChild<QQuickItem *>("editSaveButton");
+        QVERIFY(editDialog && editScroll && newKey && newVal && addFieldBtn && editSaveBtn);
+
+        QMetaObject::invokeMethod(editDialog, "open");
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+
+        auto *userInput = item(editScroll, "editFieldInput_username");
+        QVERIFY(userInput);
+        userInput->setProperty("text", "C");
+        QMetaObject::invokeMethod(userInput, "textEdited");
+
+        // Adding " username " duplicates existing "username": rejected, focuses existing row.
+        newKey->setProperty("text", " username ");
+        newVal->setProperty("text", "B");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(!editDialog->property("errorText").toString().isEmpty());
+        QVERIFY(userInput->hasActiveFocus());
+
+        // Distinct key succeeds after trimming, then adding that same key again is rejected.
+        newKey->setProperty("text", "  region  ");
+        newVal->setProperty("text", "eu-west");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(editDialog->property("errorText").toString().isEmpty());
+        auto *regionInput = item(editScroll, "editFieldInput_region");
+        QVERIFY(regionInput);
+        QCOMPARE(regionInput->property("text").toString(), QString("eu-west"));
+
+        newKey->setProperty("text", "region");
+        newVal->setProperty("text", "us-east");
+        QMetaObject::invokeMethod(addFieldBtn, "clicked");
+        QVERIFY(!editDialog->property("errorText").toString().isEmpty());
+        QVERIFY(regionInput->hasActiveFocus());
+
+        // Saving persists the user's edit "C" and distinct key "region", not overwritten by "B".
+        QMetaObject::invokeMethod(editSaveBtn, "clicked");
+        QTRY_VERIFY(!editDialog->property("visible").toBool());
+        QTRY_COMPARE(backend.detailUsername(), QString("C"));
+        QTRY_VERIFY([&]() {
+            for (const QVariant &v : backend.detailFields()) {
+                const QVariantMap row = v.toMap();
+                if (row.value("key").toString() == "region")
+                    return row.value("value").toString() == "eu-west";
+            }
+            return false;
+        }());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(VaultTests)

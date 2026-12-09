@@ -24,6 +24,7 @@
 	"Edit %1": "Edit %1",
 	"Edit selected item": "Edit selected item",
 	"Escape closes": "Escape closes",
+	"Field \"%1\" already exists. Edit the existing row instead.": "Field \"%1\" already exists. Edit the existing row instead.",
 	"Field names and values cannot contain line breaks.": "Field names and values cannot contain line breaks.",
 	"Field names cannot be empty or contain '='.": "Field names cannot be empty or contain '='.",
 	"Fields": "Fields",

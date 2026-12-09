@@ -22,6 +22,14 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool dialogOpen: addDialog.opened || editDialog.opened || deleteDialog.opened || help.opened
+    readonly property int firstSensitiveDetailFieldIndex: {
+        for (let i = 0; i < backend.detailFields.length; ++i) {
+            if (backend.detailFields[i].sensitive)
+                return i
+        }
+        return -1
+    }
+    readonly property bool hasRevealableSecret: backend.detailPasswords.length > 0 || win.firstSensitiveDetailFieldIndex >= 0
     readonly property var itemTypes: ["login", "note", "card", "identity"]
     readonly property int topBarHeight: Math.round(52 * theme.textScale)
     readonly property int footerHeight: Math.round(32 * theme.textScale)
@@ -149,7 +157,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+N"; enabled: backend.unlocked && !win.dialogOpen; onActivated: addDialog.open() }
     Shortcut { sequence: "Ctrl+E"; enabled: backend.detailReady && !win.dialogOpen; onActivated: editDialog.open() }
     Shortcut { sequence: "Ctrl+F"; enabled: backend.unlocked && !win.dialogOpen; onActivated: { searchField.forceActiveFocus(); searchField.selectAll() } }
-    Shortcut { sequence: "Ctrl+R"; enabled: backend.detailReady && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.togglePasswordRevealed() }
+    Shortcut { sequence: "Ctrl+R"; enabled: backend.detailReady && win.hasRevealableSecret && !win.dialogOpen; onActivated: backend.togglePasswordRevealed() }
     Shortcut { sequence: "Ctrl+U"; enabled: backend.detailReady && backend.detailUsername.length > 0 && !win.dialogOpen; onActivated: backend.copyUsername() }
     Shortcut { sequence: "Ctrl+P"; enabled: backend.detailReady && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.copyPassword(0) }
     Shortcut { sequence: "Ctrl+T"; enabled: backend.detailReady && backend.totpValid && !win.dialogOpen; onActivated: backend.copyTotp() }
@@ -898,6 +906,7 @@ ApplicationWindow {
                                             Repeater {
                                                 model: backend.detailFields
                                                 delegate: RowLayout {
+                                                    required property int index
                                                     required property var modelData
                                                     Layout.fillWidth: true
                                                     spacing: 12
@@ -926,6 +935,19 @@ ApplicationWindow {
                                                             horizontalAlignment: Text.AlignLeft
                                                             wrapMode: Text.Wrap
                                                         }
+                                                    }
+
+                                                    VaultButton {
+                                                        objectName: "revealFieldButton_" + modelData.key
+                                                        visible: modelData.sensitive
+                                                        enabled: backend.detailReady
+                                                        text: backend.passwordRevealed ? qsTr("Hide") : qsTr("Reveal")
+                                                        keyHint: backend.detailPasswords.length === 0
+                                                                 && index === win.firstSensitiveDetailFieldIndex
+                                                                 ? "Ctrl+R" : ""
+                                                        quiet: true
+                                                        compact: true
+                                                        onClicked: backend.togglePasswordRevealed()
                                                     }
 
                                                     VaultButton {
@@ -1304,11 +1326,13 @@ ApplicationWindow {
                     spacing: 8
 
                     Repeater {
+                        id: editRowsRepeater
                         model: editRowsModel
                         delegate: RowLayout {
                             required property int index
                             required property string fieldKey
                             required property string fieldValue
+                            property alias valueField: editRowValueField
                             Layout.fillWidth: true
                             spacing: 10
 
@@ -1322,6 +1346,7 @@ ApplicationWindow {
                             }
 
                             VaultField {
+                                id: editRowValueField
                                 objectName: "editFieldInput_" + fieldKey
                                 Layout.fillWidth: true
                                 text: fieldValue
@@ -1369,6 +1394,22 @@ ApplicationWindow {
                         if (editDialog.isReservedFieldKey(k)) {
                             editDialog.errorText = qsTr("Reserved internal field names cannot be edited.")
                             return
+                        }
+                        for (let i = 0; i < editRowsModel.count; ++i) {
+                            if (editRowsModel.get(i).fieldKey === k) {
+                                editDialog.errorText = qsTr("Field \"%1\" already exists. Edit the existing row instead.").arg(k)
+                                const existing = editRowsRepeater.itemAt(i)
+                                if (existing && existing.valueField) {
+                                    const rowTop = existing.y
+                                    const rowBottom = existing.y + existing.height
+                                    if (rowTop < editFieldsScroll.contentY)
+                                        editFieldsScroll.contentY = Math.max(0, rowTop)
+                                    else if (rowBottom > editFieldsScroll.contentY + editFieldsScroll.height)
+                                        editFieldsScroll.contentY = Math.max(0, rowBottom - editFieldsScroll.height)
+                                    existing.valueField.forceActiveFocus()
+                                }
+                                return
+                            }
                         }
                         editDialog.errorText = ""
                         editRowsModel.append({

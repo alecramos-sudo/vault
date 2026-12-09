@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QEvent>
 #include <QPointer>
+#include <QSet>
 #include <QVariantMap>
 
 namespace {
@@ -962,6 +963,7 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
     }
 
     QList<QPair<QString, QString>> pairs;
+    QSet<QString> seenKeys;
     const bool matchesLoadedDetail = (m_hasDetail && m_detailTitle == title);
     for (const QVariant &entry : fields) {
         const QVariantMap map = entry.toMap();
@@ -985,6 +987,11 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
             fail(tr("Reserved internal field names cannot be edited."));
             return;
         }
+        if (seenKeys.contains(key)) {
+            fail(tr("Field \"%1\" already exists. Edit the existing row instead.").arg(key));
+            return;
+        }
+        seenKeys.insert(key);
 
         if (map.contains("originalValue") && !isNew) {
             if (value == map.value("originalValue").toString())

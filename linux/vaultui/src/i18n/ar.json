@@ -28,6 +28,7 @@
 	"Edit %1": "تعديل %1",
 	"Edit selected item": "تعديل العنصر المحدد",
 	"Escape closes": "Escape للإغلاق",
+	"Field \"%1\" already exists. Edit the existing row instead.": "الحقل \"%1\" موجود بالفعل. عدّل الصف الموجود بدلًا من ذلك.",
 	"Field names and values cannot contain line breaks.": "لا يمكن أن تحتوي أسماء الحقول أو قيمها على فواصل أسطر.",
 	"Field names cannot be empty or contain '='.": "لا يمكن أن تكون أسماء الحقول فارغة أو تحتوي على '='.",
 	"Fields": "الحقول",

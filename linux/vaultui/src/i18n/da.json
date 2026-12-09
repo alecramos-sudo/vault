@@ -24,6 +24,7 @@
 	"Edit %1": "Rediger %1",
 	"Edit selected item": "Rediger valgt post",
 	"Escape closes": "Escape lukker",
+	"Field \"%1\" already exists. Edit the existing row instead.": "Feltet \"%1\" findes allerede. Rediger den eksisterende række i stedet.",
 	"Field names and values cannot contain line breaks.": "Feltnavne og værdier må ikke indeholde linjeskift.",
 	"Field names cannot be empty or contain '='.": "Feltnavne må ikke være tomme eller indeholde '='.",
 	"Fields": "Felter",
