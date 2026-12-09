@@ -179,6 +179,7 @@ private:
     void clearDetailData();
     void clearDetail();
     void wipeAllSecrets();
+    void reconcileStaleWrite(const QString &vault, bool ok);
     void lockInternal(bool dueToIdle);
     void updateTotpTimer();
 
@@ -186,6 +187,7 @@ private:
     SecretClipboard *m_clipboard = nullptr;
 
     quint64 m_sessionGeneration = 0;
+    quint64 m_refreshSequence = 0;
     quint64 m_detailGeneration = 0;
     quint64 m_totpGeneration = 0;
 

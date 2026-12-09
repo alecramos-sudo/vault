@@ -16,7 +16,9 @@ void FakeVaultClient::addVault(const QString &name, const QByteArray &passphrase
         m_vaults.insert(name, std::move(rec));
         return;
     }
-    if (it->passphrase != passphrase) {
+    if (!m_vaultOrder.contains(name))
+        m_vaultOrder << name;
+    if (it->recordId == 0 || it->passphrase != passphrase) {
         it->recordId = ++m_nextRecordId;
         it->passphrase = passphrase;
     }

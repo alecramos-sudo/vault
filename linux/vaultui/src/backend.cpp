@@ -350,6 +350,7 @@ void Backend::lock() {
 
 void Backend::lockInternal(bool dueToIdle) {
     ++m_sessionGeneration;
+    ++m_refreshSequence;
     ++m_detailGeneration;
     ++m_totpGeneration;
     m_idleTimer.stop();
@@ -407,6 +408,15 @@ void Backend::wipeAllSecrets() {
     m_detailItemType.clear();
 }
 
+void Backend::reconcileStaleWrite(const QString &vault, bool ok) {
+    if (!ok || m_selectedVault != vault)
+        return;
+    if (m_unlocked)
+        refresh();
+    else if (m_unlockInFlight)
+        m_refreshAfterUnlock = true;
+}
+
 void Backend::refresh() {
     if (!m_unlocked || m_passphrase.isEmpty())
         return;
@@ -415,13 +425,16 @@ void Backend::refresh() {
     setError({});
 
     const quint64 gen = m_sessionGeneration;
+    const quint64 seq = ++m_refreshSequence;
     const QString keepItemId = m_selectedItemId;
     const QString keepTitle = m_selectedTitle;
     QPointer<Backend> self(this);
     m_client->listItems(m_selectedVault, m_passphrase,
-                        [self, gen, keepItemId, keepTitle](VaultResult<QList<VaultItemSummary>> result) {
-                            if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
+                        [self, gen, seq, keepItemId, keepTitle](VaultResult<QList<VaultItemSummary>> result) {
+                            if (!self || gen != self->m_sessionGeneration || !self->m_unlocked
+                                || seq != self->m_refreshSequence) {
                                 return;
+                            }
                             self->setBusy(false);
                             if (!result.ok) {
                                 self->setError(result.error);
@@ -900,11 +913,18 @@ void Backend::addItem(const QString &title, const QString &itemType, const QStri
 
     QByteArray pwBytes = password.toUtf8();
     const quint64 gen = m_sessionGeneration;
+    const QString vault = m_selectedVault;
     QPointer<Backend> self(this);
-    m_client->addItem(m_selectedVault, m_passphrase, trimmedTitle, itemType.isEmpty() ? "login" : itemType,
+    m_client->addItem(vault, m_passphrase, trimmedTitle, itemType.isEmpty() ? "login" : itemType,
                       fields, std::move(pwBytes),
-                      [self, gen, trimmedTitle, requestId](VaultVoidResult result) {
-                          if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
+                      [self, gen, vault, trimmedTitle, requestId](VaultVoidResult result) {
+                          if (!self)
+                              return;
+                          if (gen != self->m_sessionGeneration) {
+                              self->reconcileStaleWrite(vault, result.ok);
+                              return;
+                          }
+                          if (!self->m_unlocked)
                               return;
                           self->setBusy(false);
                           if (!result.ok) {
@@ -993,10 +1013,17 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
     setError({});
 
     const quint64 gen = m_sessionGeneration;
+    const QString vault = m_selectedVault;
     QPointer<Backend> self(this);
-    m_client->editItem(m_selectedVault, m_passphrase, title, effectiveType, pairs,
-                       [self, gen, title, requestId](VaultVoidResult result) {
-                           if (!self || gen != self->m_sessionGeneration || !self->m_unlocked)
+    m_client->editItem(vault, m_passphrase, title, effectiveType, pairs,
+                       [self, gen, vault, title, requestId](VaultVoidResult result) {
+                           if (!self)
+                               return;
+                           if (gen != self->m_sessionGeneration) {
+                               self->reconcileStaleWrite(vault, result.ok);
+                               return;
+                           }
+                           if (!self->m_unlocked)
                                return;
                            self->setBusy(false);
                            if (!result.ok) {
@@ -1031,12 +1058,7 @@ void Backend::removeItem(const QString &title) {
                              if (!self)
                                  return;
                              if (gen != self->m_sessionGeneration) {
-                                 if (result.ok && self->m_selectedVault == vault) {
-                                     if (self->m_unlocked)
-                                         self->refresh();
-                                     else if (self->m_unlockInFlight)
-                                         self->m_refreshAfterUnlock = true;
-                                 }
+                                 self->reconcileStaleWrite(vault, result.ok);
                                  return;
                              }
                              if (!self->m_unlocked)

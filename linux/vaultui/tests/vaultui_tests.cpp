@@ -498,11 +498,11 @@ private slots:
         // Verify in-place zeroing on live QByteArray storage before release.
         QByteArray liveBytes("top-secret-field-value");
         QVERIFY(liveBytes.isDetached());
-        const char *origBytePtr = liveBytes.constData();
+        const auto origByteAddr = reinterpret_cast<quintptr>(liveBytes.constData());
         const qsizetype origByteLen = liveBytes.size();
-        QCOMPARE(origBytePtr[0], 't');
+        QCOMPARE(liveBytes.at(0), 't');
         SecureBuffer::overwriteInPlace(liveBytes);
-        QCOMPARE(liveBytes.constData(), origBytePtr);
+        QCOMPARE(reinterpret_cast<quintptr>(liveBytes.constData()), origByteAddr);
         QCOMPARE(liveBytes.size(), origByteLen);
         for (qsizetype i = 0; i < origByteLen; ++i)
             QCOMPARE(liveBytes.at(i), '\0');
@@ -510,10 +510,10 @@ private slots:
         // Verify in-place zeroing on live QString storage before release.
         QString liveText = QString::fromUtf8("top-secret-string");
         QVERIFY(liveText.isDetached());
-        const QChar *origCharPtr = liveText.constData();
+        const auto origCharAddr = reinterpret_cast<quintptr>(liveText.constData());
         const qsizetype origCharLen = liveText.size();
         SecureBuffer::overwriteInPlace(liveText);
-        QCOMPARE(liveText.constData(), origCharPtr);
+        QCOMPARE(reinterpret_cast<quintptr>(liveText.constData()), origCharAddr);
         QCOMPARE(liveText.size(), origCharLen);
         for (qsizetype i = 0; i < origCharLen; ++i)
             QCOMPARE(liveText.at(i), QChar(0));
@@ -802,7 +802,7 @@ private slots:
         itemA.title = "Item A";
         itemA.itemType = "login";
         itemA.fields = {{"totp", "JBSWY3DPEHPK3PXP"}};
-        itemA.otp = {true, "111111", 1, 30, 6, "SHA1", nowEpoch + 80, 0};
+        itemA.otp = {true, "111111", 30, 30, 6, "SHA1", nowEpoch + 30000, 0};
         client->seedItem("personal", itemA);
 
         VaultItemDetail itemB;
@@ -822,10 +822,15 @@ private slots:
         QTRY_VERIFY(backend.detailReady());
         QCOMPARE(backend.totpCode(), QString("111111"));
 
-        // Deactivate window so A's cached TOTP expires without auto-refreshing.
+        // Deactivate window and explicitly replace A's TOTP with an expired result
+        // once the fixture is ready so slow workers cannot race setup timing.
         backend.setWindowActive(false);
-        QTest::qWait(120);
-        QVERIFY(!backend.totpValid());
+        client->setTotpOverride(
+            "personal", "Item A",
+            {true, "111111", 0, 30, 6, "SHA1", QDateTime::currentMSecsSinceEpoch() - 1000, 0});
+        backend.retryTotp();
+        QTRY_VERIFY(!backend.totpValid() && backend.totpFailed());
+        client->totpRequests.clear();
 
         // Start loading B, and reactivate window before B finishes loading.
         client->holdNextGet = true;
@@ -981,6 +986,305 @@ private slots:
         QCOMPARE(backend.selectedVault(), QString("work"));
         QCOMPARE(backend.totalItemCount(), 1);
         QCOMPARE(backend.detailTitle(), QString("Work Item"));
+    }
+
+    void outOfOrderRefreshIgnoresStaleListSnapshot() {
+        class ControlledListClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            bool holdNextList = false;
+            QList<std::function<void()>> heldLists;
+
+            void listItems(const QString &vault, QByteArray passphrase,
+                           std::function<void(VaultResult<QList<VaultItemSummary>>)> callback) override {
+                if (holdNextList) {
+                    holdNextList = false;
+                    VaultResult<QList<VaultItemSummary>> snapshot;
+                    FakeVaultClient::listItems(vault, std::move(passphrase),
+                                               [&](VaultResult<QList<VaultItemSummary>> r) {
+                                                   snapshot = std::move(r);
+                                               });
+                    QCoreApplication::processEvents();
+                    heldLists.append([snapshot = std::move(snapshot), cb = std::move(callback)]() mutable {
+                        cb(std::move(snapshot));
+                    });
+                    return;
+                }
+                FakeVaultClient::listItems(vault, std::move(passphrase), std::move(callback));
+            }
+        };
+
+        auto *client = new ControlledListClient(this);
+        client->addVault("personal", "open-sesame");
+        VaultItemDetail a;
+        a.title = "Keep Me";
+        a.itemType = "login";
+        client->seedItem("personal", a);
+        VaultItemDetail b;
+        b.title = "Delete Me";
+        b.itemType = "note";
+        client->seedItem("personal", b);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        // Issue refresh #1 that snapshots both items, then remove "Delete Me"
+        // (which triggers refresh #2 returning only "Keep Me").
+        client->holdNextList = true;
+        backend.refresh();
+        QCOMPARE(client->heldLists.size(), 1);
+
+        backend.removeItem("Delete Me");
+        QTRY_COMPARE(backend.totalItemCount(), 1);
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(backend.detailTitle(), QString("Keep Me"));
+
+        // Releasing the earlier snapshot must not restore the removed item.
+        auto deliverOlderRefresh = client->heldLists.takeFirst();
+        deliverOlderRefresh();
+        QTest::qWait(30);
+        QCOMPARE(backend.totalItemCount(), 1);
+        QCOMPARE(backend.detailTitle(), QString("Keep Me"));
+    }
+
+    void staleAddAndEditAfterLockAndUnlockRefreshSameVaultOnly() {
+        class ControlledWriteClient : public FakeVaultClient {
+        public:
+            using FakeVaultClient::FakeVaultClient;
+            bool holdAdd = false;
+            bool holdEdit = false;
+            bool holdList = false;
+            QList<std::function<void()>> heldAdds;
+            QList<std::function<void()>> heldEdits;
+            QList<std::function<void()>> heldLists;
+
+            void listItems(const QString &vault, QByteArray passphrase,
+                           std::function<void(VaultResult<QList<VaultItemSummary>>)> callback) override {
+                if (holdList) {
+                    holdList = false;
+                    VaultResult<QList<VaultItemSummary>> snapshot;
+                    FakeVaultClient::listItems(vault, std::move(passphrase),
+                                               [&](VaultResult<QList<VaultItemSummary>> r) {
+                                                   snapshot = std::move(r);
+                                               });
+                    QCoreApplication::processEvents();
+                    heldLists.append([snapshot = std::move(snapshot), cb = std::move(callback)]() mutable {
+                        cb(std::move(snapshot));
+                    });
+                    return;
+                }
+                FakeVaultClient::listItems(vault, std::move(passphrase), std::move(callback));
+            }
+
+            void addItem(const QString &vault, QByteArray passphrase, const QString &title,
+                         const QString &itemType, const QList<QPair<QString, QString>> &fields,
+                         QByteArray password, std::function<void(VaultVoidResult)> callback) override {
+                if (holdAdd) {
+                    holdAdd = false;
+                    heldAdds.append([this, vault, passphrase = std::move(passphrase), title, itemType, fields,
+                                     password = std::move(password), cb = std::move(callback)]() mutable {
+                        FakeVaultClient::addItem(vault, std::move(passphrase), title, itemType, fields,
+                                                 std::move(password), std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::addItem(vault, std::move(passphrase), title, itemType, fields,
+                                         std::move(password), std::move(callback));
+            }
+
+            void editItem(const QString &vault, QByteArray passphrase, const QString &title,
+                          const QString &itemType, const QList<QPair<QString, QString>> &fields,
+                          std::function<void(VaultVoidResult)> callback) override {
+                if (holdEdit) {
+                    holdEdit = false;
+                    heldEdits.append([this, vault, passphrase = std::move(passphrase), title, itemType, fields,
+                                      cb = std::move(callback)]() mutable {
+                        FakeVaultClient::editItem(vault, std::move(passphrase), title, itemType, fields,
+                                                  std::move(cb));
+                    });
+                    return;
+                }
+                FakeVaultClient::editItem(vault, std::move(passphrase), title, itemType, fields,
+                                          std::move(callback));
+            }
+        };
+
+        auto *client = new ControlledWriteClient(this);
+        client->addVault("personal", "open-sesame");
+        client->addVault("work", "work-sesame");
+        VaultItemDetail seed;
+        seed.title = "Base Item";
+        seed.itemType = "login";
+        seed.fields = {{"username", "old-user"}};
+        client->seedItem("personal", seed);
+        VaultItemDetail workItem;
+        workItem.title = "Work Item";
+        workItem.itemType = "note";
+        client->seedItem("work", workItem);
+
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+        QSignalSpy addOkSpy(&backend, &Backend::addSucceeded);
+        QSignalSpy editOkSpy(&backend, &Backend::editSucceeded);
+
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.totalItemCount(), 1);
+
+        // 1. Stale Add commits after same vault re-unlocked -> reconciles list without dialog signal.
+        client->holdAdd = true;
+        backend.addItem("Added Late", "login", "u1", "p1", "", "", "", 101);
+        QCOMPARE(client->heldAdds.size(), 1);
+        backend.lock();
+        backend.unlock("open-sesame");
+        QTRY_COMPARE(backend.totalItemCount(), 1);
+
+        client->heldAdds.takeFirst()();
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+        QCOMPARE(addOkSpy.count(), 0);
+
+        // 2. Stale Add commits while re-unlock's stale list snapshot is in flight.
+        client->holdAdd = true;
+        backend.addItem("Added During Unlock", "note", "", "", "", "", "hi", 102);
+        QCOMPARE(client->heldAdds.size(), 1);
+        backend.lock();
+
+        client->holdList = true;
+        backend.unlock("open-sesame");
+        QCOMPARE(client->heldLists.size(), 1);
+
+        client->heldAdds.takeFirst()();
+        QTest::qWait(30);
+        client->heldLists.takeFirst()();
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_COMPARE(backend.totalItemCount(), 3);
+        QCOMPARE(addOkSpy.count(), 0);
+
+        // 3. Stale Edit commits after same vault re-unlocked -> reconciles detail without dialog signal.
+        backend.selectItem("Base Item");
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "Base Item");
+        client->holdEdit = true;
+        backend.editItem("Base Item", "login",
+                         {QVariantMap{{"key", "username"}, {"value", "new-user-1"}, {"originalValue", "old-user"}}},
+                         "", 201);
+        QCOMPARE(client->heldEdits.size(), 1);
+        backend.lock();
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailUsername(), QString("old-user"));
+
+        client->heldEdits.takeFirst()();
+        QTRY_COMPARE(backend.detailUsername(), QString("new-user-1"));
+        QCOMPARE(editOkSpy.count(), 0);
+
+        // 4. Stale Edit commits while re-unlock's stale list snapshot is in flight.
+        client->holdEdit = true;
+        backend.editItem("Base Item", "login",
+                         {QVariantMap{{"key", "username"}, {"value", "new-user-2"}, {"originalValue", "new-user-1"}}},
+                         "", 202);
+        QCOMPARE(client->heldEdits.size(), 1);
+        backend.lock();
+
+        client->holdList = true;
+        backend.unlock("open-sesame");
+        QCOMPARE(client->heldLists.size(), 1);
+
+        client->heldEdits.takeFirst()();
+        QTest::qWait(30);
+        client->heldLists.takeFirst()();
+        QTRY_VERIFY(backend.unlocked());
+        QTRY_COMPARE(backend.detailUsername(), QString("new-user-2"));
+        QCOMPARE(editOkSpy.count(), 0);
+
+        // 5. Stale Add and Edit for personal do not disturb a reopened different vault.
+        client->holdAdd = true;
+        backend.addItem("Personal Only", "note", "", "", "", "", "", 103);
+        client->holdEdit = true;
+        backend.editItem("Base Item", "login",
+                         {QVariantMap{{"key", "username"}, {"value", "new-user-3"}, {"originalValue", "new-user-2"}}},
+                         "", 203);
+        backend.setSelectedVault("work");
+        backend.unlock("work-sesame");
+        QTRY_COMPARE(backend.detailTitle(), QString("Work Item"));
+
+        client->heldAdds.takeFirst()();
+        client->heldEdits.takeFirst()();
+        QTest::qWait(40);
+        QCOMPARE(backend.selectedVault(), QString("work"));
+        QCOMPARE(backend.totalItemCount(), 1);
+        QCOMPARE(backend.detailTitle(), QString("Work Item"));
+        QCOMPARE(addOkSpy.count(), 0);
+        QCOMPARE(editOkSpy.count(), 0);
+    }
+
+    void fakeClientSeedBeforeAddVaultRegistersVaultOnce() {
+        auto *client = new FakeVaultClient(this);
+        VaultItemDetail seeded;
+        seeded.title = "Pre-Seeded";
+        seeded.itemType = "note";
+        seeded.fields = {{"notes", "kept"}};
+        client->seedItem("personal", seeded);
+        client->addVault("personal", "pw-1");
+        client->addVault("personal", "pw-1");
+
+        QStringList listedVaults;
+        bool vaultsDone = false;
+        client->listVaults([&](VaultResult<QStringList> r) {
+            QVERIFY(r.ok);
+            listedVaults = r.value;
+            vaultsDone = true;
+        });
+        QTRY_VERIFY(vaultsDone);
+        QCOMPARE(listedVaults, QStringList{"personal"});
+
+        // Empty vault selector resolves to personal and preserves seeded items.
+        QList<VaultItemSummary> listedItems;
+        bool itemsDone = false;
+        client->listItems({}, QByteArray("pw-1"), [&](VaultResult<QList<VaultItemSummary>> r) {
+            QVERIFY(r.ok);
+            listedItems = r.value;
+            itemsDone = true;
+        });
+        QTRY_VERIFY(itemsDone);
+        QCOMPARE(listedItems.size(), 1);
+        QCOMPARE(listedItems.first().title, QString("Pre-Seeded"));
+
+        // Changing passphrase rotates recordId while preserving items and single registration.
+        client->setDelayMs(40);
+        bool staleFailed = false;
+        client->listItems("personal", QByteArray("pw-1"), [&](VaultResult<QList<VaultItemSummary>> r) {
+            staleFailed = !r.ok;
+        });
+        client->addVault("personal", "pw-2");
+        QTRY_VERIFY(staleFailed);
+        client->setDelayMs(0);
+
+        vaultsDone = false;
+        client->listVaults([&](VaultResult<QStringList> r) {
+            listedVaults = r.value;
+            vaultsDone = true;
+        });
+        QTRY_VERIFY(vaultsDone);
+        QCOMPARE(listedVaults, QStringList{"personal"});
+
+        itemsDone = false;
+        client->listItems("personal", QByteArray("pw-2"), [&](VaultResult<QList<VaultItemSummary>> r) {
+            QVERIFY(r.ok);
+            listedItems = r.value;
+            itemsDone = true;
+        });
+        QTRY_VERIFY(itemsDone);
+        QCOMPARE(listedItems.size(), 1);
+        QCOMPARE(listedItems.first().title, QString("Pre-Seeded"));
     }
 
     void editRejectsReservedKeysAndSubmitsOnlyChangedFields() {
