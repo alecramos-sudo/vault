@@ -12,6 +12,8 @@ ApplicationWindow {
     visible: true
     title: qsTr("Vault")
     color: theme.background
+    font.family: theme.fontFamily
+    font.pixelSize: Math.round(13 * theme.textScale)
 
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
@@ -21,6 +23,11 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool dialogOpen: addDialog.opened || editDialog.opened || deleteDialog.opened || help.opened
     readonly property var itemTypes: ["login", "note", "card", "identity"]
+    readonly property int topBarHeight: Math.round(52 * theme.textScale)
+    readonly property int footerHeight: Math.round(32 * theme.textScale)
+    readonly property int sidebarWidth: Math.round(300 * theme.textScale)
+    readonly property color hairlineColor: Qt.alpha(theme.foreground, 0.12)
+    readonly property color subtleHairlineColor: Qt.alpha(theme.foreground, 0.09)
     property int nextWriteRequestId: 0
 
     function allocateWriteRequestId() {
@@ -151,6 +158,20 @@ ApplicationWindow {
     Shortcut { sequence: "Down"; enabled: backend.unlocked && !win.dialogOpen; onActivated: win.moveSelection(1) }
     Shortcut { sequence: "Escape"; enabled: backend.unlocked && !win.dialogOpen && backend.searchQuery.length > 0; onActivated: backend.setSearchQuery("") }
 
+    component SectionHeading: VaultText {
+        size: 11
+        color: theme.secondaryForeground
+        font.letterSpacing: 1.3
+        font.capitalization: Font.AllUppercase
+        horizontalAlignment: Text.AlignLeft
+    }
+
+    component Hairline: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: win.subtleHairlineColor
+    }
+
     Item {
         anchors.fill: parent
         LayoutMirroring.enabled: win.rightToLeft
@@ -163,110 +184,147 @@ ApplicationWindow {
             // Page 0: Locked screen
             Item {
                 ColumnLayout {
-                    anchors.centerIn: parent
-                    width: Math.min(parent.width - 64, 380)
-                    spacing: 16
+                    anchors.fill: parent
+                    spacing: 0
 
-                    Image {
-                        Layout.alignment: Qt.AlignHCenter
-                        source: "qrc:/vaultui.svg"
-                        sourceSize.width: 56
-                        sourceSize.height: 56
-                        Layout.preferredWidth: 56
-                        Layout.preferredHeight: 56
-                    }
-
-                    Label {
-                        objectName: "unlockHeading"
+                    Item {
                         Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        text: qsTr("Unlock your vault")
-                        font.pixelSize: 24
-                        font.bold: true
-                        wrapMode: Text.Wrap
-                    }
+                        Layout.fillHeight: true
 
-                    ComboBox {
-                        id: vaultCombo
-                        objectName: "vaultCombo"
-                        Layout.fillWidth: true
-                        visible: backend.vaults.length > 0
-                        enabled: !backend.busy
-                        model: backend.vaults
-                        currentIndex: Math.max(0, backend.vaults.indexOf(backend.selectedVault))
-                        Material.roundedScale: theme.radius
-                        onActivated: backend.setSelectedVault(currentText)
-                    }
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - 64, Math.round(340 * theme.textScale))
+                            spacing: 12
 
-                    TextField {
-                        id: passphraseField
-                        objectName: "passphraseField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("Passphrase")
-                        echoMode: TextInput.Password
-                        enabled: !backend.busy && backend.hasVaults
-                        focus: !backend.unlocked
-                        Material.roundedScale: theme.radius
-                        onAccepted: win.submitUnlock()
-                    }
+                            VaultGlyph {
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.bottomMargin: 4
+                                name: "lock"
+                                size: 32
+                                stroke: 1.5
+                                color: backend.errorMessage.length > 0 ? theme.red : theme.accent
+                            }
 
-                    Label {
-                        objectName: "unlockError"
-                        Layout.fillWidth: true
-                        visible: backend.errorMessage.length > 0
-                        text: backend.errorMessage
-                        textFormat: Text.PlainText
-                        color: theme.colors.red
-                        wrapMode: Text.Wrap
-                        horizontalAlignment: Text.AlignHCenter
-                    }
+                            VaultText {
+                                objectName: "unlockHeading"
+                                Layout.fillWidth: true
+                                Layout.bottomMargin: 6
+                                horizontalAlignment: Text.AlignHCenter
+                                text: qsTr("Unlock your vault")
+                                size: 16
+                                font.weight: Font.DemiBold
+                                color: theme.brightForeground
+                                wrapMode: Text.Wrap
+                            }
 
-                    Label {
-                        objectName: "unlockStatus"
-                        Layout.fillWidth: true
-                        visible: backend.statusMessage.length > 0 && backend.errorMessage.length === 0
-                        text: backend.statusMessage
-                        textFormat: Text.PlainText
-                        color: theme.colors.muted || theme.foreground
-                        wrapMode: Text.Wrap
-                        horizontalAlignment: Text.AlignHCenter
-                    }
+                            VaultCombo {
+                                id: vaultCombo
+                                objectName: "vaultCombo"
+                                Layout.fillWidth: true
+                                visible: backend.vaults.length > 0
+                                enabled: !backend.busy
+                                model: backend.vaults
+                                currentIndex: Math.max(0, backend.vaults.indexOf(backend.selectedVault))
+                                onActivated: backend.setSelectedVault(currentText)
+                            }
 
-                    Button {
-                        id: unlockButton
-                        objectName: "unlockButton"
-                        Layout.fillWidth: true
-                        text: backend.busy ? qsTr("Unlocking…") : qsTr("Unlock")
-                        highlighted: true
-                        enabled: passphraseField.text.length > 0 && !backend.busy && backend.hasVaults
-                        Material.roundedScale: theme.radius
-                        onClicked: win.submitUnlock()
-                        contentItem: Label {
-                            text: unlockButton.text
-                            font: unlockButton.font
-                            color: unlockButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
+                            VaultField {
+                                id: passphraseField
+                                objectName: "passphraseField"
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Passphrase")
+                                echoMode: TextInput.Password
+                                enabled: !backend.busy && backend.hasVaults
+                                focus: !backend.unlocked
+                                onAccepted: win.submitUnlock()
+                            }
+
+                            VaultText {
+                                objectName: "unlockError"
+                                Layout.fillWidth: true
+                                visible: backend.errorMessage.length > 0
+                                text: backend.errorMessage
+                                size: 12
+                                color: theme.red
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            VaultText {
+                                objectName: "unlockStatus"
+                                Layout.fillWidth: true
+                                visible: backend.statusMessage.length > 0 && backend.errorMessage.length === 0
+                                text: backend.statusMessage
+                                size: 12
+                                color: theme.secondaryForeground
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            VaultButton {
+                                id: unlockButton
+                                objectName: "unlockButton"
+                                Layout.fillWidth: true
+                                Layout.topMargin: 2
+                                text: backend.busy ? qsTr("Unlocking…") : qsTr("Unlock")
+                                primary: true
+                                keyHint: "⏎"
+                                enabled: passphraseField.text.length > 0 && !backend.busy && backend.hasVaults
+                                onClicked: win.submitUnlock()
+                            }
+
+                            VaultText {
+                                objectName: "noVaultsHint"
+                                Layout.fillWidth: true
+                                visible: !backend.hasVaults && backend.errorMessage.length === 0
+                                text: qsTr("No local vaults found. Create or enroll a vault with the vault CLI.")
+                                size: 12
+                                color: theme.secondaryForeground
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                            }
                         }
                     }
 
-                    Label {
-                        objectName: "noVaultsHint"
+                    // Quiet footer matching Plain/Omawrite
+                    Item {
                         Layout.fillWidth: true
-                        visible: !backend.hasVaults && backend.errorMessage.length === 0
-                        text: qsTr("No local vaults found. Create or enroll a vault with the vault CLI.")
-                        color: theme.colors.muted || theme.foreground
-                        wrapMode: Text.Wrap
-                        horizontalAlignment: Text.AlignHCenter
-                    }
+                        Layout.preferredHeight: win.footerHeight
 
-                    Label {
-                        Layout.fillWidth: true
-                        Layout.topMargin: 8
-                        horizontalAlignment: Text.AlignHCenter
-                        text: qsTr("Press F1 for shortcuts")
-                        font.pixelSize: 12
-                        color: theme.colors.muted || theme.foreground
+                        Rectangle {
+                            anchors.top: parent.top
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            height: 1
+                            color: win.subtleHairlineColor
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 10
+
+                            Item { Layout.fillWidth: true }
+
+                            Row {
+                                spacing: 6
+                                HoverHandler { id: unlockHelpHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler { onTapped: help.opened ? help.close() : help.open() }
+
+                                VaultKeyCap {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "F1"
+                                    quiet: true
+                                }
+                                VaultText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: qsTr("Shortcuts")
+                                    size: 11.5
+                                    color: unlockHelpHover.hovered ? theme.foreground : theme.secondaryForeground
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -277,80 +335,179 @@ ApplicationWindow {
                     anchors.fill: parent
                     spacing: 0
 
+                    // Unified top bar spanning both panes (Folio pattern)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: win.topBarHeight
+                        color: theme.background
+
+                        RowLayout {
+                            anchors.fill: parent
+                            spacing: 0
+
+                            // Left header aligned with list pane
+                            Item {
+                                Layout.preferredWidth: win.sidebarWidth
+                                Layout.fillHeight: true
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 16
+                                    anchors.rightMargin: 12
+                                    spacing: 8
+
+                                    VaultGlyph {
+                                        name: "lock"
+                                        size: 15
+                                        color: theme.accent
+                                    }
+
+                                    VaultText {
+                                        Layout.fillWidth: true
+                                        text: backend.selectedVault.length > 0 ? backend.selectedVault : qsTr("Vault")
+                                        size: 14
+                                        font.weight: Font.DemiBold
+                                        color: theme.brightForeground
+                                        horizontalAlignment: Text.AlignLeft
+                                        elide: Text.ElideRight
+                                    }
+
+                                    VaultButton {
+                                        id: addButton
+                                        objectName: "addButton"
+                                        text: qsTr("New")
+                                        keyHint: "Ctrl+N"
+                                        quiet: true
+                                        compact: true
+                                        onClicked: addDialog.open()
+                                    }
+                                }
+                            }
+
+                            // Divider aligned with pane split
+                            Rectangle {
+                                Layout.preferredWidth: 1
+                                Layout.fillHeight: true
+                                color: win.hairlineColor
+                            }
+
+                            // Right header aligned with detail pane
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 28
+                                    anchors.rightMargin: 16
+                                    spacing: 6
+
+                                    VaultText {
+                                        objectName: "detailTitle"
+                                        Layout.fillWidth: true
+                                        visible: backend.hasDetail
+                                        text: backend.detailTitle
+                                        size: 15
+                                        font.weight: Font.DemiBold
+                                        color: theme.brightForeground
+                                        horizontalAlignment: Text.AlignLeft
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Item {
+                                        Layout.fillWidth: true
+                                        visible: !backend.hasDetail
+                                    }
+
+                                    VaultButton {
+                                        objectName: "editButton"
+                                        visible: backend.hasDetail
+                                        text: qsTr("Edit")
+                                        keyHint: "Ctrl+E"
+                                        quiet: true
+                                        compact: true
+                                        enabled: backend.detailReady
+                                        onClicked: editDialog.open()
+                                    }
+
+                                    VaultButton {
+                                        id: deleteButton
+                                        objectName: "deleteButton"
+                                        visible: backend.hasDetail
+                                        text: qsTr("Remove")
+                                        dangerGhost: true
+                                        compact: true
+                                        enabled: backend.detailReady
+                                        onClicked: deleteDialog.open()
+                                    }
+
+                                    Rectangle {
+                                        visible: backend.hasDetail
+                                        Layout.preferredWidth: 1
+                                        Layout.preferredHeight: 16
+                                        Layout.leftMargin: 4
+                                        Layout.rightMargin: 4
+                                        color: win.hairlineColor
+                                    }
+
+                                    VaultButton {
+                                        objectName: "lockButton"
+                                        text: qsTr("Lock")
+                                        keyHint: "Ctrl+L"
+                                        quiet: true
+                                        compact: true
+                                        onClicked: backend.lock()
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            height: 1
+                            color: win.hairlineColor
+                        }
+                    }
+
+                    // Main two-pane area
                     RowLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         spacing: 0
 
-                        // Left pane: header, search, item list
-                        Rectangle {
-                            Layout.preferredWidth: 300
+                        // Left pane: search + item list on unified background
+                        Item {
+                            Layout.preferredWidth: win.sidebarWidth
                             Layout.fillHeight: true
-                            color: theme.colors.lighter_background || theme.background
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 12
-                                spacing: 8
+                                anchors.topMargin: 12
+                                anchors.bottomMargin: 8
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                spacing: 10
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: backend.selectedVault.length > 0 ? backend.selectedVault : qsTr("Vault")
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: 16
-                                        font.bold: true
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Button {
-                                        id: addButton
-                                        objectName: "addButton"
-                                        text: qsTr("New")
-                                        highlighted: true
-                                        Material.roundedScale: theme.radius
-                                        focusPolicy: Qt.NoFocus
-                                        onClicked: addDialog.open()
-                                        contentItem: Label {
-                                            text: addButton.text
-                                            font: addButton.font
-                                            color: theme.accentForeground
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                        }
-                                    }
-
-                                    Button {
-                                        objectName: "lockButton"
-                                        text: qsTr("Lock")
-                                        flat: true
-                                        Material.roundedScale: theme.radius
-                                        focusPolicy: Qt.NoFocus
-                                        onClicked: backend.lock()
-                                    }
-                                }
-
-                                TextField {
+                                VaultField {
                                     id: searchField
                                     objectName: "searchField"
                                     Layout.fillWidth: true
                                     placeholderText: qsTr("Search items")
+                                    keyHint: "Ctrl+F"
                                     text: backend.searchQuery
-                                    Material.roundedScale: theme.radius
                                     onTextEdited: backend.setSearchQuery(text)
                                     Keys.onUpPressed: win.moveSelection(-1)
                                     Keys.onDownPressed: win.moveSelection(1)
                                 }
 
-                                Label {
+                                SectionHeading {
                                     objectName: "itemCount"
                                     Layout.fillWidth: true
+                                    Layout.leftMargin: 4
+                                    Layout.topMargin: 2
                                     text: qsTr("%Ln items", "", backend.filteredItems.length)
-                                    font.pixelSize: 12
-                                    color: theme.colors.muted || theme.foreground
                                 }
 
                                 Item {
@@ -364,8 +521,11 @@ ApplicationWindow {
                                         clip: true
                                         model: backend.filteredItems
                                         spacing: 2
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: VaultScrollBar { }
 
-                                        delegate: Rectangle {
+                                        delegate: Item {
+                                            id: rowItem
                                             required property int index
                                             required property var modelData
                                             readonly property bool selected: backend.selectedItemId.length > 0
@@ -373,48 +533,63 @@ ApplicationWindow {
                                                                            : modelData.title === backend.selectedTitle
 
                                             width: ListView.view.width
-                                            height: 48
-                                            radius: Math.min(4, theme.radius)
-                                            color: selected ? theme.colors.selection : "transparent"
+                                            height: Math.round(36 * theme.textScale)
+
+                                            Rectangle {
+                                                anchors.fill: parent
+                                                radius: Math.min(4, theme.radius)
+                                                color: rowItem.selected ? Qt.alpha(theme.accent, 0.18)
+                                                     : rowMouse.containsMouse ? Qt.alpha(theme.foreground, 0.05)
+                                                     : "transparent"
+                                            }
 
                                             RowLayout {
                                                 anchors.fill: parent
-                                                anchors.leftMargin: 12
-                                                anchors.rightMargin: 12
-                                                spacing: 8
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                spacing: 10
 
-                                                Label {
+                                                VaultGlyph {
+                                                    name: rowItem.modelData.itemType
+                                                    size: 15
+                                                    color: rowItem.selected ? theme.accent : theme.secondaryForeground
+                                                }
+
+                                                VaultText {
                                                     Layout.fillWidth: true
-                                                    text: modelData.title
-                                                    textFormat: Text.PlainText
-                                                    font.bold: selected
+                                                    text: rowItem.modelData.title
+                                                    size: 13
+                                                    color: rowItem.selected ? theme.accent : theme.foreground
+                                                    font.weight: rowItem.selected ? Font.DemiBold : Font.Normal
                                                     horizontalAlignment: Text.AlignLeft
                                                     elide: Text.ElideRight
                                                 }
 
-                                                Label {
-                                                    text: win.localizedType(modelData.itemType)
-                                                    textFormat: Text.PlainText
-                                                    font.pixelSize: 11
-                                                    color: theme.colors.muted || theme.foreground
+                                                VaultText {
+                                                    text: win.localizedType(rowItem.modelData.itemType)
+                                                    size: 11
+                                                    color: theme.secondaryForeground
                                                 }
                                             }
 
                                             MouseArea {
+                                                id: rowMouse
                                                 anchors.fill: parent
-                                                onClicked: backend.selectItemById(modelData.itemId)
+                                                hoverEnabled: true
+                                                onClicked: backend.selectItemById(rowItem.modelData.itemId)
                                             }
                                         }
                                     }
 
-                                    Label {
+                                    VaultText {
                                         objectName: "emptyListLabel"
                                         anchors.centerIn: parent
                                         width: parent.width - 24
                                         visible: backend.filteredItems.length === 0
                                         horizontalAlignment: Text.AlignHCenter
                                         wrapMode: Text.Wrap
-                                        color: theme.colors.muted || theme.foreground
+                                        size: 12
+                                        color: theme.secondaryForeground
                                         text: backend.searchQuery.length > 0
                                               ? qsTr("No matching items")
                                               : qsTr("No items yet. Press Ctrl+N to add one.")
@@ -423,25 +598,25 @@ ApplicationWindow {
                             }
                         }
 
-                        // Pane divider
+                        // Pane hairline divider
                         Rectangle {
                             Layout.preferredWidth: 1
                             Layout.fillHeight: true
-                            color: theme.colors.selection
+                            color: win.hairlineColor
                         }
 
-                        // Right pane: item detail
+                        // Right pane: item detail (flat sections + hairlines, no Material cards)
                         Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
 
-                            Label {
+                            VaultText {
                                 objectName: "selectItemPrompt"
                                 anchors.centerIn: parent
                                 visible: !backend.hasDetail && !backend.detailLoading
                                 text: qsTr("Select an item")
-                                color: theme.colors.muted || theme.foreground
-                                font.pixelSize: 16
+                                color: theme.secondaryForeground
+                                size: 13
                             }
 
                             BusyIndicator {
@@ -457,146 +632,107 @@ ApplicationWindow {
                                 contentWidth: width
                                 contentHeight: detailColumn.implicitHeight + 48
                                 boundsBehavior: Flickable.StopAtBounds
+                                ScrollBar.vertical: VaultScrollBar { }
 
                                 ColumnLayout {
                                     id: detailColumn
-                                    width: parent.width - 56
+                                    width: Math.max(0, parent.width - 56)
                                     anchors.top: parent.top
-                                    anchors.topMargin: 24
+                                    anchors.topMargin: 20
                                     anchors.horizontalCenter: parent.horizontalCenter
-                                    spacing: 16
+                                    spacing: 0
 
-                                    // Item header
+                                    // Quiet type subtitle
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        spacing: 12
+                                        Layout.bottomMargin: 16
+                                        spacing: 8
 
-                                        ColumnLayout {
+                                        VaultGlyph {
+                                            name: backend.detailItemType
+                                            size: 14
+                                            color: theme.secondaryForeground
+                                        }
+
+                                        VaultText {
                                             Layout.fillWidth: true
-                                            spacing: 4
-
-                                            Label {
-                                                objectName: "detailTitle"
-                                                Layout.fillWidth: true
-                                                text: backend.detailTitle
-                                                textFormat: Text.PlainText
-                                                font.pixelSize: 24
-                                                font.bold: true
-                                                horizontalAlignment: Text.AlignLeft
-                                                elide: Text.ElideRight
-                                            }
-
-                                            Label {
-                                                Layout.fillWidth: true
-                                                text: win.localizedType(backend.detailItemType)
-                                                textFormat: Text.PlainText
-                                                font.pixelSize: 12
-                                                horizontalAlignment: Text.AlignLeft
-                                                color: theme.colors.muted || theme.foreground
-                                            }
-                                        }
-
-                                        Button {
-                                            objectName: "editButton"
-                                            text: qsTr("Edit")
-                                            enabled: backend.detailReady
-                                            Material.roundedScale: theme.radius
-                                            focusPolicy: Qt.NoFocus
-                                            onClicked: editDialog.open()
-                                        }
-
-                                        Button {
-                                            id: deleteButton
-                                            objectName: "deleteButton"
-                                            text: qsTr("Remove")
-                                            flat: true
-                                            enabled: backend.detailReady
-                                            Material.roundedScale: theme.radius
-                                            focusPolicy: Qt.NoFocus
-                                            onClicked: deleteDialog.open()
-                                            contentItem: Label {
-                                                text: deleteButton.text
-                                                font: deleteButton.font
-                                                color: deleteButton.enabled ? theme.colors.red : (theme.colors.muted || theme.foreground)
-                                                horizontalAlignment: Text.AlignHCenter
-                                                verticalAlignment: Text.AlignVCenter
-                                            }
+                                            text: win.localizedType(backend.detailItemType)
+                                            size: 12
+                                            color: theme.secondaryForeground
+                                            horizontalAlignment: Text.AlignLeft
                                         }
                                     }
 
-                                    // Username card
-                                    Rectangle {
+                                    Hairline { visible: backend.detailUsername.length > 0 || backend.detailPasswords.length > 0 || backend.hasTotp || backend.detailFields.length > 0 }
+
+                                    // Username row
+                                    Item {
                                         Layout.fillWidth: true
                                         visible: backend.detailUsername.length > 0
-                                        implicitHeight: usernameRow.implicitHeight + 24
-                                        radius: theme.radius
-                                        color: theme.colors.lighter_background || theme.background
-                                        border.color: theme.colors.selection
+                                        implicitHeight: usernameRow.implicitHeight + 28
 
                                         RowLayout {
                                             id: usernameRow
-                                            anchors.fill: parent
-                                            anchors.margins: 12
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
                                             spacing: 12
 
                                             ColumnLayout {
                                                 Layout.fillWidth: true
-                                                spacing: 2
+                                                spacing: 4
 
-                                                Label {
+                                                SectionHeading {
                                                     Layout.fillWidth: true
                                                     text: qsTr("Username")
-                                                    font.pixelSize: 12
-                                                    horizontalAlignment: Text.AlignLeft
-                                                    color: theme.colors.muted || theme.foreground
                                                 }
 
-                                                Label {
+                                                VaultText {
                                                     objectName: "detailUsernameValue"
                                                     Layout.fillWidth: true
                                                     text: backend.detailUsername
-                                                    textFormat: Text.PlainText
+                                                    size: 13.5
+                                                    color: theme.brightForeground
                                                     horizontalAlignment: Text.AlignLeft
                                                     elide: Text.ElideRight
                                                 }
                                             }
 
-                                            Button {
+                                            VaultButton {
                                                 objectName: "copyUsernameButton"
                                                 text: qsTr("Copy")
+                                                keyHint: "Ctrl+U"
+                                                quiet: true
+                                                compact: true
                                                 enabled: backend.detailReady
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
                                                 onClicked: backend.copyUsername()
                                             }
                                         }
                                     }
 
-                                    // Password card
-                                    Rectangle {
+                                    Hairline { visible: backend.detailUsername.length > 0 && (backend.detailPasswords.length > 0 || backend.hasTotp || backend.detailFields.length > 0) }
+
+                                    // Password row
+                                    Item {
                                         Layout.fillWidth: true
                                         visible: backend.detailPasswords.length > 0
-                                        implicitHeight: passwordColumn.implicitHeight + 24
-                                        radius: theme.radius
-                                        color: theme.colors.lighter_background || theme.background
-                                        border.color: theme.colors.selection
+                                        implicitHeight: passwordColumn.implicitHeight + 28
 
                                         ColumnLayout {
                                             id: passwordColumn
-                                            anchors.fill: parent
-                                            anchors.margins: 12
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
                                             spacing: 6
 
-                                            Label {
+                                            SectionHeading {
                                                 Layout.fillWidth: true
                                                 text: backend.detailPasswords.length > 1
                                                       ? qsTr("Password (conflicting)")
                                                       : qsTr("Password")
-                                                font.pixelSize: 12
-                                                horizontalAlignment: Text.AlignLeft
                                                 color: backend.detailPasswords.length > 1
-                                                       ? theme.colors.red
-                                                       : (theme.colors.muted || theme.foreground)
+                                                       ? theme.red
+                                                       : theme.secondaryForeground
                                             }
 
                                             Repeater {
@@ -605,36 +741,37 @@ ApplicationWindow {
                                                     required property int index
                                                     required property string modelData
                                                     Layout.fillWidth: true
-                                                    spacing: 8
+                                                    spacing: 6
 
-                                                    Label {
+                                                    VaultText {
                                                         objectName: index === 0 ? "detailPasswordValue" : ("detailPasswordValue_" + index)
                                                         Layout.fillWidth: true
                                                         // Fixed-width mask avoids leaking password length.
                                                         text: backend.passwordRevealed ? modelData : "••••••••••"
-                                                        textFormat: Text.PlainText
-                                                        font.family: "monospace"
+                                                        size: 13.5
+                                                        color: theme.brightForeground
                                                         horizontalAlignment: Text.AlignLeft
                                                         wrapMode: Text.WrapAnywhere
                                                     }
 
-                                                    Button {
+                                                    VaultButton {
                                                         objectName: index === 0 ? "revealButton" : ("revealButton_" + index)
                                                         visible: index === 0
                                                         enabled: backend.detailReady
                                                         text: backend.passwordRevealed ? qsTr("Hide") : qsTr("Reveal")
-                                                        flat: true
-                                                        Material.roundedScale: theme.radius
-                                                        focusPolicy: Qt.NoFocus
+                                                        keyHint: "Ctrl+R"
+                                                        quiet: true
+                                                        compact: true
                                                         onClicked: backend.togglePasswordRevealed()
                                                     }
 
-                                                    Button {
+                                                    VaultButton {
                                                         objectName: index === 0 ? "copyPasswordButton" : ("copyPasswordButton_" + index)
                                                         enabled: backend.detailReady
                                                         text: qsTr("Copy")
-                                                        Material.roundedScale: theme.radius
-                                                        focusPolicy: Qt.NoFocus
+                                                        keyHint: index === 0 ? "Ctrl+P" : ""
+                                                        quiet: true
+                                                        compact: true
                                                         onClicked: backend.copyPassword(index)
                                                     }
                                                 }
@@ -642,48 +779,44 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    // TOTP card
-                                    Rectangle {
+                                    Hairline { visible: backend.detailPasswords.length > 0 && (backend.hasTotp || backend.detailFields.length > 0) }
+
+                                    // TOTP row
+                                    Item {
                                         Layout.fillWidth: true
                                         visible: backend.hasTotp
-                                        implicitHeight: totpRow.implicitHeight + 24
-                                        radius: theme.radius
-                                        color: theme.colors.lighter_background || theme.background
-                                        border.color: theme.colors.selection
+                                        implicitHeight: totpRow.implicitHeight + 28
 
                                         RowLayout {
                                             id: totpRow
-                                            anchors.fill: parent
-                                            anchors.margins: 12
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
                                             spacing: 12
 
                                             ColumnLayout {
                                                 Layout.fillWidth: true
-                                                spacing: 2
+                                                spacing: 6
 
-                                                Label {
+                                                SectionHeading {
                                                     Layout.fillWidth: true
                                                     text: qsTr("One-time code")
-                                                    font.pixelSize: 12
-                                                    horizontalAlignment: Text.AlignLeft
-                                                    color: theme.colors.muted || theme.foreground
                                                 }
 
                                                 RowLayout {
                                                     Layout.fillWidth: true
                                                     spacing: 12
 
-                                                    Label {
+                                                    VaultText {
                                                         objectName: "detailTotpValue"
                                                         text: backend.totpValid ? win.formatTotpCode(backend.totpCode) : "—"
-                                                        textFormat: Text.PlainText
-                                                        font.family: "monospace"
-                                                        font.pixelSize: 20
-                                                        font.bold: true
-                                                        color: backend.totpValid ? theme.accent : (theme.colors.muted || theme.foreground)
+                                                        size: 20
+                                                        font.weight: Font.DemiBold
+                                                        font.letterSpacing: 1.4
+                                                        color: backend.totpValid ? theme.accent : theme.secondaryForeground
                                                     }
 
-                                                    Label {
+                                                    VaultText {
                                                         objectName: "detailTotpRemaining"
                                                         text: {
                                                             const _lang = translator.language
@@ -693,60 +826,73 @@ ApplicationWindow {
                                                                 return qsTr("Refresh failed")
                                                             return qsTr("Refreshing…")
                                                         }
-                                                        textFormat: Text.PlainText
-                                                        font.pixelSize: 12
+                                                        size: 12
                                                         color: (backend.totpFailed || (backend.totpValid && backend.totpRemaining <= 5))
-                                                               ? theme.colors.red
-                                                               : (theme.colors.muted || theme.foreground)
+                                                               ? theme.red
+                                                               : theme.secondaryForeground
                                                     }
 
                                                     Item { Layout.fillWidth: true }
                                                 }
+
+                                                Rectangle {
+                                                    visible: backend.totpValid
+                                                    Layout.preferredWidth: Math.round(132 * theme.textScale)
+                                                    Layout.preferredHeight: 2
+                                                    color: Qt.alpha(theme.foreground, 0.12)
+                                                    radius: Math.min(1, theme.radius)
+
+                                                    Rectangle {
+                                                        anchors.top: parent.top
+                                                        anchors.bottom: parent.bottom
+                                                        anchors.left: parent.left
+                                                        width: parent.width * Math.max(0, Math.min(1, backend.totpRemaining / Math.max(1, backend.totpPeriod)))
+                                                        color: backend.totpRemaining <= 5 ? theme.red : theme.accent
+                                                        radius: parent.radius
+                                                    }
+                                                }
                                             }
 
-                                            Button {
+                                            VaultButton {
                                                 objectName: "retryTotpButton"
                                                 visible: backend.totpFailed
                                                 enabled: backend.detailReady
                                                 text: qsTr("Retry")
-                                                flat: true
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
+                                                quiet: true
+                                                compact: true
                                                 onClicked: backend.retryTotp()
                                             }
 
-                                            Button {
+                                            VaultButton {
                                                 objectName: "copyTotpButton"
                                                 text: qsTr("Copy")
+                                                keyHint: "Ctrl+T"
+                                                quiet: true
+                                                compact: true
                                                 enabled: backend.detailReady && backend.totpValid
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
                                                 onClicked: backend.copyTotp()
                                             }
                                         }
                                     }
 
+                                    Hairline { visible: backend.hasTotp && backend.detailFields.length > 0 }
+
                                     // Additional fields
-                                    Rectangle {
+                                    Item {
                                         Layout.fillWidth: true
                                         visible: backend.detailFields.length > 0
-                                        implicitHeight: fieldsColumn.implicitHeight + 24
-                                        radius: theme.radius
-                                        color: theme.colors.lighter_background || theme.background
-                                        border.color: theme.colors.selection
+                                        implicitHeight: fieldsColumn.implicitHeight + 28
 
                                         ColumnLayout {
                                             id: fieldsColumn
-                                            anchors.fill: parent
-                                            anchors.margins: 12
-                                            spacing: 10
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 12
 
-                                            Label {
+                                            SectionHeading {
                                                 Layout.fillWidth: true
                                                 text: qsTr("Fields")
-                                                font.pixelSize: 12
-                                                horizontalAlignment: Text.AlignLeft
-                                                color: theme.colors.muted || theme.foreground
                                             }
 
                                             Repeater {
@@ -760,34 +906,33 @@ ApplicationWindow {
                                                         Layout.fillWidth: true
                                                         spacing: 2
 
-                                                        Label {
+                                                        VaultText {
                                                             objectName: "detailFieldKey_" + modelData.key
                                                             Layout.fillWidth: true
                                                             text: modelData.key
-                                                            textFormat: Text.PlainText
-                                                            font.pixelSize: 12
+                                                            size: 11.5
                                                             horizontalAlignment: Text.AlignLeft
-                                                            color: theme.colors.muted || theme.foreground
+                                                            color: theme.secondaryForeground
                                                         }
 
-                                                        Label {
+                                                        VaultText {
                                                             objectName: "detailFieldValue_" + modelData.key
                                                             Layout.fillWidth: true
                                                             text: modelData.sensitive && !backend.passwordRevealed
                                                                   ? "••••••••••"
                                                                   : modelData.value
-                                                            textFormat: Text.PlainText
+                                                            size: 13
+                                                            color: theme.foreground
                                                             horizontalAlignment: Text.AlignLeft
                                                             wrapMode: Text.Wrap
                                                         }
                                                     }
 
-                                                    Button {
+                                                    VaultButton {
                                                         text: qsTr("Copy")
-                                                        flat: true
+                                                        quiet: true
+                                                        compact: true
                                                         enabled: backend.detailReady
-                                                        Material.roundedScale: theme.radius
-                                                        focusPolicy: Qt.NoFocus
                                                         onClicked: backend.copyField(modelData.key)
                                                     }
                                                 }
@@ -799,42 +944,52 @@ ApplicationWindow {
                         }
                     }
 
-                    // Bottom status bar
+                    // Bottom status bar (Plain/Omawrite quiet footer)
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 34
-                        color: theme.colors.lighter_background || theme.background
+                        Layout.preferredHeight: win.footerHeight
+                        color: theme.background
 
                         Rectangle {
                             anchors.top: parent.top
                             anchors.left: parent.left
                             anchors.right: parent.right
                             height: 1
-                            color: theme.colors.selection
+                            color: win.subtleHairlineColor
                         }
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 12
-                            anchors.rightMargin: 12
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
                             spacing: 12
 
-                            Label {
+                            VaultText {
                                 objectName: "statusBarMessage"
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
-                                font.pixelSize: 12
+                                size: 11.5
+                                horizontalAlignment: Text.AlignLeft
                                 text: backend.errorMessage.length > 0 ? backend.errorMessage : backend.statusMessage
-                                textFormat: Text.PlainText
-                                color: backend.errorMessage.length > 0
-                                       ? theme.colors.red
-                                       : (theme.colors.muted || theme.foreground)
+                                color: backend.errorMessage.length > 0 ? theme.red : theme.secondaryForeground
                             }
 
-                            Label {
-                                font.pixelSize: 12
-                                color: theme.colors.muted || theme.foreground
-                                text: qsTr("F1 Shortcuts")
+                            Row {
+                                spacing: 6
+                                HoverHandler { id: footerHelpHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler { onTapped: help.opened ? help.close() : help.open() }
+
+                                VaultKeyCap {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "F1"
+                                    quiet: true
+                                }
+                                VaultText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    size: 11.5
+                                    color: footerHelpHover.hovered ? theme.foreground : theme.secondaryForeground
+                                    text: qsTr("Shortcuts")
+                                }
                             }
                         }
                     }
@@ -843,7 +998,7 @@ ApplicationWindow {
         }
     }
 
-    // Add item dialog
+    // Add item dialog (FolioDialog styling)
     Dialog {
         id: addDialog
         objectName: "addDialog"
@@ -851,11 +1006,30 @@ ApplicationWindow {
         modal: true
         focus: true
         title: qsTr("New item")
+        topPadding: 0
+        leftPadding: 24
+        rightPadding: 24
+        bottomPadding: 22
         Material.roundedScale: theme.radius
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle {
             color: theme.background
-            border.color: theme.colors.selection
+            border.width: 1
+            border.color: theme.accent
             radius: theme.radius
+        }
+        header: VaultText {
+            LayoutMirroring.enabled: win.rightToLeft
+            text: addDialog.title
+            size: 16
+            font.weight: Font.DemiBold
+            color: theme.brightForeground
+            horizontalAlignment: Text.AlignLeft
+            elide: Text.ElideRight
+            leftPadding: 24
+            rightPadding: 24
+            topPadding: 22
+            bottomPadding: 14
         }
 
         property string errorText: ""
@@ -888,120 +1062,111 @@ ApplicationWindow {
             LayoutMirroring.childrenInherit: true
 
             Flickable {
+                id: addFieldsScroll
                 Layout.fillWidth: true
-                Layout.preferredWidth: 380
-                Layout.preferredHeight: Math.min(addFieldsColumn.implicitHeight + 12, Math.max(120, win.height - 220))
+                Layout.preferredWidth: Math.min(win.width - 112, Math.round(400 * theme.textScale))
+                Layout.preferredHeight: Math.min(addFieldsColumn.implicitHeight + 4, Math.max(120, win.height - 220))
                 Layout.maximumHeight: Math.max(120, win.height - 220)
                 clip: true
                 contentWidth: width
-                contentHeight: addFieldsColumn.implicitHeight + 12
+                contentHeight: addFieldsColumn.implicitHeight + 4
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: VaultScrollBar { }
 
                 ColumnLayout {
                     id: addFieldsColumn
-                    y: 8
-                    width: parent.width - 8
+                    y: 2
+                    width: addFieldsScroll.contentHeight > addFieldsScroll.height ? addFieldsScroll.width - 8 : addFieldsScroll.width
                     spacing: 10
 
-                    TextField {
+                    VaultField {
                         id: addTitleField
                         objectName: "addTitleField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("Title")
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
 
-                    ComboBox {
+                    VaultCombo {
                         id: addTypeCombo
                         objectName: "addTypeCombo"
                         Layout.fillWidth: true
                         enabled: !addDialog.submitting
                         model: win.itemTypes.map(function(t) { return win.localizedType(t) })
-                        Material.roundedScale: theme.radius
                     }
 
-                    TextField {
+                    VaultField {
                         id: addUsernameField
                         objectName: "addUsernameField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("Username")
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
 
-                    TextField {
+                    VaultField {
                         id: addPasswordField
                         objectName: "addPasswordField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("Password")
                         echoMode: TextInput.Password
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
 
-                    TextField {
+                    VaultField {
                         id: addTotpField
                         objectName: "addTotpField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("TOTP secret (optional)")
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
 
-                    TextField {
+                    VaultField {
                         id: addUrlField
                         objectName: "addUrlField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("URL (optional)")
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
 
-                    TextField {
+                    VaultField {
                         id: addNotesField
                         objectName: "addNotesField"
                         Layout.fillWidth: true
                         placeholderText: qsTr("Notes (optional)")
                         enabled: !addDialog.submitting
-                        Material.roundedScale: theme.radius
                     }
                 }
             }
 
-            Label {
+            VaultText {
                 id: addErrorLabel
                 objectName: "addErrorLabel"
                 Layout.fillWidth: true
                 visible: addDialog.errorText.length > 0
                 text: addDialog.errorText
-                textFormat: Text.PlainText
-                color: theme.colors.red
+                size: 12
+                color: theme.red
                 wrapMode: Text.Wrap
             }
 
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 8
-                spacing: 8
+                spacing: 10
 
                 Item { Layout.fillWidth: true }
 
-                Button {
+                VaultButton {
                     text: qsTr("Cancel")
-                    flat: true
-                    Material.roundedScale: theme.radius
                     onClicked: addDialog.reject()
                 }
 
-                Button {
+                VaultButton {
                     id: addSubmitButton
                     objectName: "addSubmitButton"
                     text: qsTr("Add")
-                    highlighted: true
+                    primary: true
                     enabled: addTitleField.text.trim().length > 0 && !addDialog.submitting && !backend.busy
-                    Material.roundedScale: theme.radius
                     onClicked: {
                         addDialog.errorText = ""
                         const reqId = win.allocateWriteRequestId()
@@ -1012,19 +1177,12 @@ ApplicationWindow {
                                         addPasswordField.text, addTotpField.text, addUrlField.text,
                                         addNotesField.text, reqId)
                     }
-                    contentItem: Label {
-                        text: addSubmitButton.text
-                        font: addSubmitButton.font
-                        color: addSubmitButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
             }
         }
     }
 
-    // Edit item dialog
+    // Edit item dialog (FolioDialog styling)
     ListModel { id: editRowsModel }
 
     Dialog {
@@ -1034,23 +1192,31 @@ ApplicationWindow {
         modal: true
         focus: true
         title: qsTr("Edit %1").arg(editDialog.targetTitle)
+        topPadding: 0
+        leftPadding: 24
+        rightPadding: 24
+        bottomPadding: 20
         Material.roundedScale: theme.radius
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle {
             color: theme.background
-            border.color: theme.colors.selection
+            border.width: 1
+            border.color: theme.accent
             radius: theme.radius
         }
-        header: Label {
+        header: VaultText {
             objectName: "editDialogTitle"
+            LayoutMirroring.enabled: win.rightToLeft
             text: editDialog.title
-            textFormat: Text.PlainText
-            font.pixelSize: 18
-            font.bold: true
+            size: 16
+            font.weight: Font.DemiBold
+            color: theme.brightForeground
+            horizontalAlignment: Text.AlignLeft
             elide: Text.ElideRight
             leftPadding: 24
             rightPadding: 24
             topPadding: 20
-            bottomPadding: 8
+            bottomPadding: 12
         }
 
         property string targetItemId: ""
@@ -1107,36 +1273,35 @@ ApplicationWindow {
         onClosed: clearDraft()
 
         ColumnLayout {
-            spacing: 10
+            spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            ComboBox {
+            VaultCombo {
                 id: editTypeCombo
                 Layout.fillWidth: true
-                Layout.preferredWidth: 420
+                Layout.preferredWidth: Math.min(win.width - 112, Math.round(440 * theme.textScale))
                 enabled: !editDialog.submitting
                 model: win.itemTypes.map(function(t) { return win.localizedType(t) })
-                Material.roundedScale: theme.radius
             }
 
             Flickable {
                 id: editFieldsScroll
                 objectName: "editFieldsScroll"
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(editFieldsColumn.implicitHeight + 12, Math.max(72, win.height - 370))
-                Layout.maximumHeight: Math.max(72, win.height - 370)
+                Layout.preferredHeight: Math.min(editFieldsColumn.implicitHeight + 4, Math.max(72, win.height - 340))
+                Layout.maximumHeight: Math.max(72, win.height - 340)
                 clip: true
                 contentWidth: width
-                contentHeight: editFieldsColumn.implicitHeight + 12
+                contentHeight: editFieldsColumn.implicitHeight + 4
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: VaultScrollBar { }
 
                 ColumnLayout {
                     id: editFieldsColumn
-                    y: 8
-                    width: editFieldsScroll.width - 8
-                    spacing: 10
+                    y: 2
+                    width: editFieldsScroll.contentHeight > editFieldsScroll.height ? editFieldsScroll.width - 8 : editFieldsScroll.width
+                    spacing: 8
 
                     Repeater {
                         model: editRowsModel
@@ -1145,23 +1310,23 @@ ApplicationWindow {
                             required property string fieldKey
                             required property string fieldValue
                             Layout.fillWidth: true
-                            spacing: 8
+                            spacing: 10
 
-                            Label {
-                                Layout.preferredWidth: 110
+                            VaultText {
+                                Layout.preferredWidth: Math.round(104 * theme.textScale)
                                 text: fieldKey
-                                textFormat: Text.PlainText
+                                size: 12
+                                horizontalAlignment: Text.AlignLeft
                                 elide: Text.ElideRight
-                                color: theme.colors.muted || theme.foreground
+                                color: theme.secondaryForeground
                             }
 
-                            TextField {
+                            VaultField {
                                 objectName: "editFieldInput_" + fieldKey
                                 Layout.fillWidth: true
                                 text: fieldValue
                                 enabled: !editDialog.submitting
                                 placeholderText: qsTr("Value")
-                                Material.roundedScale: theme.radius
                                 onTextEdited: editRowsModel.setProperty(index, "fieldValue", text)
                             }
                         }
@@ -1173,29 +1338,26 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 8
 
-                TextField {
+                VaultField {
                     id: editNewKeyField
                     objectName: "editNewKeyField"
-                    Layout.preferredWidth: 110
+                    Layout.preferredWidth: Math.round(112 * theme.textScale)
                     enabled: !editDialog.submitting
                     placeholderText: qsTr("New field")
-                    Material.roundedScale: theme.radius
                 }
 
-                TextField {
+                VaultField {
                     id: editNewValueField
                     objectName: "editNewValueField"
                     Layout.fillWidth: true
                     enabled: !editDialog.submitting
                     placeholderText: qsTr("Value")
-                    Material.roundedScale: theme.radius
                 }
 
-                Button {
+                VaultButton {
                     objectName: "editAddFieldButton"
                     text: qsTr("Add")
                     enabled: editNewKeyField.text.trim().length > 0 && !editDialog.submitting
-                    Material.roundedScale: theme.radius
                     onClicked: {
                         const k = editNewKeyField.text.trim()
                         if (k.length === 0)
@@ -1221,48 +1383,44 @@ ApplicationWindow {
                 }
             }
 
-            TextField {
+            VaultField {
                 id: editNewPasswordField
                 objectName: "editNewPasswordField"
                 Layout.fillWidth: true
                 enabled: !editDialog.submitting
                 placeholderText: qsTr("New password (leave blank to keep)")
                 echoMode: TextInput.Password
-                Material.roundedScale: theme.radius
             }
 
-            Label {
+            VaultText {
                 id: editErrorLabel
                 objectName: "editErrorLabel"
                 Layout.fillWidth: true
                 visible: editDialog.errorText.length > 0
                 text: editDialog.errorText
-                textFormat: Text.PlainText
-                color: theme.colors.red
+                size: 12
+                color: theme.red
                 wrapMode: Text.Wrap
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 8
-                spacing: 8
+                Layout.topMargin: 6
+                spacing: 10
 
                 Item { Layout.fillWidth: true }
 
-                Button {
+                VaultButton {
                     text: qsTr("Cancel")
-                    flat: true
-                    Material.roundedScale: theme.radius
                     onClicked: editDialog.reject()
                 }
 
-                Button {
+                VaultButton {
                     id: editSaveButton
                     objectName: "editSaveButton"
                     text: qsTr("Save")
-                    highlighted: true
+                    primary: true
                     enabled: editDialog.targetTitle.length > 0 && !editDialog.submitting && !backend.busy
-                    Material.roundedScale: theme.radius
                     onClicked: {
                         editDialog.errorText = ""
                         const out = []
@@ -1284,19 +1442,12 @@ ApplicationWindow {
                         editDialog.submitting = true
                         backend.editItem(editDialog.targetTitle, typeUpdate, out, editNewPasswordField.text, reqId)
                     }
-                    contentItem: Label {
-                        text: editSaveButton.text
-                        font: editSaveButton.font
-                        color: editSaveButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
             }
         }
     }
 
-    // Delete confirmation dialog (Escape cancels and loses nothing)
+    // Delete confirmation dialog (Folio ConfirmDialog: red border, Escape cancels)
     Dialog {
         id: deleteDialog
         objectName: "deleteDialog"
@@ -1304,11 +1455,30 @@ ApplicationWindow {
         modal: true
         focus: true
         title: qsTr("Remove item")
+        topPadding: 0
+        leftPadding: 24
+        rightPadding: 24
+        bottomPadding: 22
         Material.roundedScale: theme.radius
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle {
             color: theme.background
-            border.color: theme.colors.selection
+            border.width: 1
+            border.color: theme.red
             radius: theme.radius
+        }
+        header: VaultText {
+            LayoutMirroring.enabled: win.rightToLeft
+            text: deleteDialog.title
+            size: 16
+            font.weight: Font.DemiBold
+            color: theme.brightForeground
+            horizontalAlignment: Text.AlignLeft
+            elide: Text.ElideRight
+            leftPadding: 24
+            rightPadding: 24
+            topPadding: 22
+            bottomPadding: 12
         }
 
         property string targetItemId: ""
@@ -1333,52 +1503,42 @@ ApplicationWindow {
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Label {
+            VaultText {
                 objectName: "deletePromptLabel"
                 Layout.fillWidth: true
-                Layout.preferredWidth: 340
+                Layout.preferredWidth: Math.min(win.width - 112, Math.round(360 * theme.textScale))
+                horizontalAlignment: Text.AlignLeft
                 wrapMode: Text.Wrap
                 text: qsTr("Remove \"%1\" from this vault?").arg(deleteDialog.targetTitle)
-                textFormat: Text.PlainText
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 10
 
                 Item { Layout.fillWidth: true }
 
-                Button {
+                VaultButton {
                     text: qsTr("Cancel")
-                    flat: true
-                    Material.roundedScale: theme.radius
                     onClicked: deleteDialog.reject()
                 }
 
-                Button {
+                VaultButton {
                     id: confirmDeleteButton
                     objectName: "confirmDeleteButton"
                     text: qsTr("Remove")
-                    highlighted: true
+                    destructive: true
                     enabled: deleteDialog.targetTitle.length > 0 && !backend.busy
-                    Material.roundedScale: theme.radius
                     onClicked: {
                         backend.removeItem(deleteDialog.targetTitle)
                         deleteDialog.accept()
-                    }
-                    contentItem: Label {
-                        text: confirmDeleteButton.text
-                        font: confirmDeleteButton.font
-                        color: confirmDeleteButton.enabled ? theme.accentForeground : (theme.colors.muted || theme.foreground)
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
                     }
                 }
             }
         }
     }
 
-    // Shortcuts overlay
+    // Shortcuts overlay (Folio HelpOverlay pattern: grouped, keycaps on right)
     Popup {
         id: help
         objectName: "help"
@@ -1386,52 +1546,151 @@ ApplicationWindow {
         modal: true
         focus: true
         padding: 24
+        width: Math.min(win.width - 48, Math.round(540 * theme.textScale))
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle {
             color: theme.background
-            border.color: theme.colors.selection
+            border.width: 1
+            border.color: Qt.alpha(theme.foreground, 0.18)
             radius: theme.radius
         }
 
+        readonly property var groups: [
+            {
+                title: qsTr("Vault"),
+                rows: [
+                    { action: qsTr("Lock vault"), ways: [["Ctrl", "L"]] },
+                    { action: qsTr("Focus search"), ways: [["Ctrl", "F"]] },
+                    { action: qsTr("Show or hide shortcuts"), ways: [["F1"], ["Ctrl", "?"]] },
+                    { action: qsTr("Quit"), ways: [["Ctrl", "Q"]] }
+                ]
+            },
+            {
+                title: qsTr("Items"),
+                rows: [
+                    { action: qsTr("New item"), ways: [["Ctrl", "N"]] },
+                    { action: qsTr("Edit selected item"), ways: [["Ctrl", "E"]] },
+                    { action: qsTr("Remove selected item"), ways: [["Ctrl", "Backspace"]] },
+                    { action: qsTr("Select previous or next item"), ways: [["↑"], ["↓"]] }
+                ]
+            },
+            {
+                title: qsTr("Secrets"),
+                rows: [
+                    { action: qsTr("Reveal or hide password"), ways: [["Ctrl", "R"]] },
+                    { action: qsTr("Copy username"), ways: [["Ctrl", "U"]] },
+                    { action: qsTr("Copy password"), ways: [["Ctrl", "P"]] },
+                    { action: qsTr("Copy one-time code"), ways: [["Ctrl", "T"]] }
+                ]
+            }
+        ]
+
         ColumnLayout {
-            spacing: 8
+            anchors.fill: parent
+            spacing: 16
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Label {
-                text: qsTr("Keyboard shortcuts")
-                font.pixelSize: 16
-                font.bold: true
-                Layout.bottomMargin: 4
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                VaultText {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignLeft
+                    text: qsTr("Keyboard shortcuts")
+                    size: 16
+                    font.weight: Font.DemiBold
+                    color: theme.brightForeground
+                    elide: Text.ElideRight
+                }
+
+                VaultText {
+                    text: qsTr("Escape closes")
+                    size: 12
+                    color: theme.secondaryForeground
+                }
             }
 
-            Repeater {
-                model: [
-                    { keys: "Ctrl+L", action: qsTr("Lock vault") },
-                    { keys: "Ctrl+N", action: qsTr("New item") },
-                    { keys: "Ctrl+E", action: qsTr("Edit selected item") },
-                    { keys: "Ctrl+F", action: qsTr("Focus search") },
-                    { keys: "Ctrl+R", action: qsTr("Reveal or hide password") },
-                    { keys: "Ctrl+U", action: qsTr("Copy username") },
-                    { keys: "Ctrl+P", action: qsTr("Copy password") },
-                    { keys: "Ctrl+T", action: qsTr("Copy one-time code") },
-                    { keys: "Ctrl+Backspace", action: qsTr("Remove selected item") },
-                    { keys: "Up / Down", action: qsTr("Select previous or next item") },
-                    { keys: "F1 / Ctrl+?", action: qsTr("Show or hide shortcuts") },
-                    { keys: "Ctrl+Q", action: qsTr("Quit") }
-                ]
-                delegate: RowLayout {
-                    required property var modelData
-                    spacing: 24
+            Flickable {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(helpGroupsColumn.implicitHeight, Math.max(160, win.height - 140))
+                clip: true
+                contentWidth: width
+                contentHeight: helpGroupsColumn.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: VaultScrollBar { }
 
-                    Label {
-                        Layout.preferredWidth: 120
-                        text: modelData.keys
-                        color: theme.accent
-                        font.bold: true
-                    }
+                ColumnLayout {
+                    id: helpGroupsColumn
+                    width: parent.width
+                    spacing: 16
 
-                    Label {
-                        text: modelData.action
+                    Repeater {
+                        model: help.groups
+                        delegate: ColumnLayout {
+                            id: helpGroup
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 4
+
+                            SectionHeading {
+                                Layout.fillWidth: true
+                                Layout.bottomMargin: 2
+                                text: helpGroup.modelData.title
+                            }
+
+                            Repeater {
+                                model: helpGroup.modelData.rows
+                                delegate: RowLayout {
+                                    id: helpRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: Math.round(26 * theme.textScale)
+                                    spacing: 16
+
+                                    VaultText {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignLeft
+                                        text: helpRow.modelData.action
+                                        size: 13
+                                        color: theme.foreground
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Row {
+                                        spacing: 6
+                                        LayoutMirroring.enabled: false
+                                        LayoutMirroring.childrenInherit: true
+                                        Repeater {
+                                            model: helpRow.modelData.ways
+                                            delegate: Row {
+                                                id: wayRow
+                                                required property var modelData
+                                                required property int index
+                                                spacing: 4
+
+                                                VaultText {
+                                                    visible: wayRow.index > 0
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: "/"
+                                                    size: 12
+                                                    color: theme.secondaryForeground
+                                                }
+
+                                                Repeater {
+                                                    model: wayRow.modelData
+                                                    delegate: VaultKeyCap {
+                                                        required property string modelData
+                                                        text: modelData
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
