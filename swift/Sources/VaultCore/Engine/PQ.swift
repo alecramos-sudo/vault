@@ -52,6 +52,9 @@ public struct PqStatus: Sendable, Equatable {
 	public var deviceId: String
 	public var localHasPqKey: Bool
 	public var localPublishedPqKey: Bool
+	// The auth log publishes a PQ key for this device but no local copy remains
+	// (see `forgetLostDevicePq`); `pq-upgrade` replaces it.
+	public var localPqKeyLost: Bool
 	public var currentEpoch: Int
 	public var activeDevices: [PqDeviceStatus]
 	public var pendingDevices: [PqDeviceStatus]
@@ -67,6 +70,7 @@ public struct PqUpgradeResult: Sendable, Equatable {
 	public var deviceId: String
 	public var devicePqPub: String
 	public var alreadyUpgraded: Bool
+	public var replacedLostKey: Bool
 	public var entryHash: String?
 }
 
@@ -106,6 +110,7 @@ extension VaultEngine {
 		}
 
 		let publishedPq = AuthLog.activeDeviceMember(membership, deviceId)?.devices[deviceId]?.pqPub
+		let localPqKeyLost = localPqPub == nil && publishedPq != nil
 		let saved = try savedRelay(store)
 		let cached = try cachedRelayCapabilities(store)
 		return PqStatus(
@@ -113,10 +118,11 @@ extension VaultEngine {
 			deviceId: deviceId,
 			localHasPqKey: localPqPub != nil,
 			localPublishedPqKey: localPqPub != nil && publishedPq == localPqPub,
+			localPqKeyLost: localPqKeyLost,
 			currentEpoch: win?.epoch ?? 1,
 			activeDevices: active,
 			pendingDevices: pending,
-			allActivePqReady: !active.isEmpty && active.allSatisfy(\.hasPqKey),
+			allActivePqReady: !active.isEmpty && active.allSatisfy(\.hasPqKey) && !localPqKeyLost,
 			stalePendingCount: pending.filter(\.stale).count,
 			relayUrl: cached?.url ?? saved?.url,
 			relayProtocolVersion: cached?.protocolVersion,
@@ -171,7 +177,7 @@ extension VaultEngine {
 					}
 					if me.devices[deviceId]?.pqPub == derivedPub, metaPq == derivedPub {
 						return PqUpgradeResult(
-							deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: true, entryHash: nil)
+							deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: true, replacedLostKey: false, entryHash: nil)
 					}
 					let entry = try signedEntry(
 						chain, .setDevicePq(userId: userId, deviceId: deviceId, devicePqPub: derivedPub),
@@ -179,12 +185,14 @@ extension VaultEngine {
 					try store.setMeta("devicePqPub", derivedPub)
 					try store.appendAuthEntry(entry)
 					return PqUpgradeResult(
-						deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: false, entryHash: entry.hash)
+						deviceId: deviceId, devicePqPub: derivedPub, alreadyUpgraded: false, replacedLostKey: false,
+						entryHash: entry.hash)
 				}
 
-				if try store.meta("devicePqPub") != nil {
-					throw VaultError.corrupt("missing devicePq private key")
-				}
+				// No local private key. If metadata or the auth log still names one, it was lost
+				// (see `forgetLostDevicePq`): the fresh key overwrites the stale metadata and the
+				// new set-device-pq supersedes the published key on replay.
+				let replacedLostKey = try store.meta("devicePqPub") != nil || me.devices[deviceId]?.pqPub != nil
 
 				// Generate a fresh X-Wing keypair, re-wrap encPrivKeys under the existing wrap key,
 				// and append set-device-pq in one atomic transaction.
@@ -205,7 +213,8 @@ extension VaultEngine {
 				try store.setMeta("encPrivKeys", resealed)
 				try store.appendAuthEntry(entry)
 				return PqUpgradeResult(
-					deviceId: deviceId, devicePqPub: pqPubB64, alreadyUpgraded: false, entryHash: entry.hash)
+					deviceId: deviceId, devicePqPub: pqPubB64, alreadyUpgraded: false, replacedLostKey: replacedLostKey,
+					entryHash: entry.hash)
 			}
 		}
 	}

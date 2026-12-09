@@ -363,7 +363,8 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			return "\(sec / 86_400)d"
 		}
 		var text = "Vault: \(st.vaultId) (epoch \(st.currentEpoch))\n"
-		text += "This device: \(st.deviceId) (local PQ key: \(st.localHasPqKey ? "yes" : "no"), published: \(st.localPublishedPqKey ? "yes" : "no"))\n"
+		let localPq = st.localPqKeyLost ? "lost, run pq-upgrade" : (st.localHasPqKey ? "yes" : "no")
+		text += "This device: \(st.deviceId) (local PQ key: \(localPq), published: \(st.localPublishedPqKey ? "yes" : "no"))\n"
 		text += "Active devices (\(st.activeDevices.count), all PQ ready: \(st.allActivePqReady ? "yes" : "no")):\n"
 		for d in st.activeDevices {
 			let me = d.isCurrentDevice ? " (this device)" : ""
@@ -389,6 +390,7 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			JSONMember("currentEpoch", .int(Int64(st.currentEpoch))),
 			JSONMember("localHasPqKey", .bool(st.localHasPqKey)),
 			JSONMember("localPublishedPqKey", .bool(st.localPublishedPqKey)),
+			JSONMember("localPqKeyLost", .bool(st.localPqKeyLost)),
 			JSONMember("allActivePqReady", .bool(st.allActivePqReady)),
 			JSONMember("stalePendingCount", .int(Int64(st.stalePendingCount))),
 			JSONMember("activeDevices", .array(st.activeDevices.map(\.json))),
@@ -425,14 +427,20 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 				writeErr("warning: local PQ upgrade succeeded, but relay sync failed (\(syncNote!)); run 'vault sync' when online\n")
 			}
 		}
-		var text = res.alreadyUpgraded
-			? "Device \(res.deviceId) already has a published X-Wing PQ key.\n"
-			: "Upgraded device \(res.deviceId) with an X-Wing PQ key and appended set-device-pq.\n"
+		var text: String
+		if res.alreadyUpgraded {
+			text = "Device \(res.deviceId) already has a published X-Wing PQ key.\n"
+		} else if res.replacedLostKey {
+			text = "Replaced the lost X-Wing PQ key on device \(res.deviceId) and appended set-device-pq.\n"
+		} else {
+			text = "Upgraded device \(res.deviceId) with an X-Wing PQ key and appended set-device-pq.\n"
+		}
 		if synced { text += "Synced with relay.\n" }
 		emit(text, [
 			JSONMember("deviceId", .string(res.deviceId)),
 			JSONMember("devicePqPub", .string(res.devicePqPub)),
 			JSONMember("alreadyUpgraded", .bool(res.alreadyUpgraded)),
+			JSONMember("replacedLostKey", .bool(res.replacedLostKey)),
 			JSONMember("entryHash", res.entryHash.map { .string($0) } ?? .null),
 			JSONMember("synced", .bool(synced)),
 			JSONMember("syncError", syncNote.map { .string($0) } ?? .null),

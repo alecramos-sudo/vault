@@ -156,6 +156,19 @@ public actor VaultEngine {
 			devicePq: pqKey)
 	}
 
+	// A client that predates device PQ keys re-seals `encPrivKeys` with only the four
+	// classical keys, so the X-Wing private key is gone while `meta["devicePqPub"]`
+	// still names it. Drop that stale public key so nothing reads or advertises it:
+	// the device then runs as not yet upgraded, `pq-status` reports the key as lost
+	// (the auth log still publishes it), and `pq-upgrade` mints a replacement.
+	// Compare-and-delete: skip if another writer changed either value since we read them.
+	static func forgetLostDevicePq(_ store: Store, encPrivKeys: String, stalePub: String) throws {
+		try store.transaction(immediate: true) {
+			guard try store.meta("encPrivKeys") == encPrivKeys, try store.meta("devicePqPub") == stalePub else { return }
+			try store.deleteMeta("devicePqPub")
+		}
+	}
+
 	// MARK: - keystore second factor
 
 	static func createWrapKey(_ accountKey: SecureBytes, keystore: PlatformKeyStore?) async throws -> (SecureBytes, WrapMeta) {
@@ -375,9 +388,10 @@ public actor VaultEngine {
 
 		// A missing keystore/DUK raises a distinct error before the passphrase check.
 		let wrap = try await openWrapKey(store, derived.accountKey, keystore: keystore)
+		let encPrivKeys = try requireMeta(store, "encPrivKeys")
 		let priv: PrivKeys
 		do {
-			priv = try wrap.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) }
+			priv = try wrap.withData { try openPriv(encPrivKeys, key: $0) }
 		} catch let err as VaultError {
 			throw err
 		} catch {
@@ -392,8 +406,8 @@ public actor VaultEngine {
 				guard metaPq == derivedPub.base64 else { throw VaultError.corrupt("devicePqPub") }
 			}
 			devicePqPub = derivedPub
-		} else if devicePqPubMeta != nil {
-			throw VaultError.corrupt("missing devicePq private key")
+		} else if let stalePub = devicePqPubMeta {
+			try forgetLostDevicePq(store, encPrivKeys: encPrivKeys, stalePub: stalePub)
 		}
 
 		let pub = PubKeys(

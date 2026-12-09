@@ -1114,3 +1114,155 @@ private func makeLegacyV1Store(
 		#expect(expOut.exitCode != 0)
 	}
 }
+
+// A client that predates device PQ keys runs `keystore enable/disable` on an upgraded
+// device: it re-seals only the four classical private keys, skips the key-wrap lock,
+// and leaves `meta["devicePqPub"]` behind. This mirrors that re-seal exactly.
+private func oldClientSetKeystore(_ store: Store, enable: Bool, keystore: MemKeyStore) async throws {
+	let kj = try JSONValue.parse(try #require(try store.meta("kdfParams")))
+	let derived = try PasswordKDF.deriveKeys(password: pw, params: try KdfParams(json: kj))
+	let current = try await VaultEngine.openWrapKey(store, derived.accountKey, keystore: keystore)
+	let priv = try current.withData { try VaultEngine.openPriv(try #require(try store.meta("encPrivKeys")), key: $0) }
+	let (wrap, meta) = enable ? try await VaultEngine.createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
+	var us = priv.userSign.data, ue = priv.userEnc.data, ds = priv.deviceSign.data, de = priv.deviceEnc.data
+	defer {
+		SecureBytes.wipe(&us)
+		SecureBytes.wipe(&ue)
+		SecureBytes.wipe(&ds)
+		SecureBytes.wipe(&de)
+	}
+	let resealed = try wrap.withData {
+		try VaultEngine.sealPriv([("userSign", us), ("userEnc", ue), ("deviceSign", ds), ("deviceEnc", de)], under: $0)
+	}
+	try store.transaction {
+		try VaultEngine.persistWrapMeta(store, meta)
+		try store.setMeta("encPrivKeys", resealed)
+	}
+}
+
+@Suite struct PQLostKeyRecoveryTests {
+	@Test func oldClientResealLosesDevicePqAndPqUpgradeRotatesIt() async throws {
+		// (keystore toggled by the old client, unlock before pq-upgrade?)
+		for (enable, unlockFirst) in [(false, true), (true, false)] {
+			let store = try memStore()
+			let ks = MemKeyStore()
+			let initRes = try await VaultEngine.initialize(store: store, password: pw, keystore: enable ? nil : ks, kdf: fastKdf)
+			let before = try await VaultEngine.unlock(store: store, password: pw, keystore: ks)
+			let stalePub = try #require(await before.publicKeys.devicePq?.base64)
+			#expect(try store.meta("devicePqPub") == stalePub)
+
+			try await oldClientSetKeystore(store, enable: enable, keystore: ks)
+			let unlockKs: PlatformKeyStore? = enable ? ks : nil
+			#expect(try store.meta("devicePqPub") == stalePub)
+
+			if unlockFirst {
+				// Unlock succeeds as a not-yet-upgraded device and drops the stale public key.
+				let lost = try await VaultEngine.unlock(store: store, password: pw, keystore: unlockKs)
+				#expect(await lost.publicKeys.devicePq == nil)
+				#expect(await lost.priv.devicePq == nil)
+				#expect(try store.meta("devicePqPub") == nil)
+				try await lost.addItem(title: "still-works", fields: [("k", "v")])
+
+				let st = try VaultEngine.pqStatus(store: store)
+				#expect(st.localPqKeyLost && !st.localHasPqKey && !st.localPublishedPqKey && !st.allActivePqReady)
+				#expect(st.activeDevices.first { $0.isCurrentDevice }?.hasPqKey == true)
+
+				// No pairing token can come from this initialized device, and the entries and
+				// tokens it emits while enrolling others never carry the stale key.
+				#expect(throws: VaultError.self) { try VaultEngine.authNewDevice(store: store, password: pw, kdf: fastKdf) }
+				#expect(throws: VaultError.self) { try VaultEngine.inviteInit(store: store, password: pw, kdf: fastKdf) }
+				let knownHashes = Set(try store.authLog().map(\.hash))
+				let s2 = try memStore()
+				let a = try VaultEngine.authNewDevice(store: s2, password: pw, kdf: fastKdf)
+				let b = try await lost.deviceAdd(a)
+				let enrollerSas = await lost.enrollmentSas(for: a)
+				#expect(try await VaultEngine.deviceConfirm(store: s2, password: pw, token: b) == enrollerSas)
+				let sj = try memStore()
+				let inv = try VaultEngine.inviteInit(store: sj, password: pw, kdf: fastKdf)
+				let join = try await lost.shareVault(inv)
+				let joinSas = try await VaultEngine.joinConfirm(store: sj, password: pw, token: join).sas
+				#expect(joinSas == (await lost.enrollmentSas(for: inv)))
+				let emitted = try store.authLog().filter { !knownHashes.contains($0.hash) }
+				#expect(emitted.count == 2)
+				for e in emitted { #expect(!e.json.stringify().contains(stalePub)) }
+				#expect(b.epochGrants.values.allSatisfy { !$0.json.stringify().contains(stalePub) })
+				#expect(!b.userPriv.json.stringify().contains(stalePub))
+				#expect(join.epochGrants.values.allSatisfy { !$0.json.stringify().contains(stalePub) })
+			}
+
+			// pq-upgrade mints a fresh key, re-seals the bundle and publishes a rotation.
+			let res = try await VaultEngine.pqUpgrade(store: store, password: pw, keystore: unlockKs)
+			#expect(!res.alreadyUpgraded && res.replacedLostKey)
+			let entryHash = try #require(res.entryHash)
+			#expect(res.devicePqPub != stalePub)
+			#expect(try store.meta("devicePqPub") == res.devicePqPub)
+
+			let chain = try store.authLog()
+			let pqEntries = chain.filter {
+				$0.body.str("deviceId") == initRes.deviceId && $0.body.str("devicePqPub") != nil
+			}
+			#expect(pqEntries.map { $0.body.str("devicePqPub") } == [stalePub, res.devicePqPub])
+			let m = try AuthLog.replay(chain, expectedVaultId: initRes.vaultId)
+			#expect(m.appliedHashes.contains(entryHash))
+			#expect(m.members[initRes.userId]?.devices[initRes.deviceId]?.pqPub == res.devicePqPub)
+
+			let healed = try await VaultEngine.unlock(store: store, password: pw, keystore: unlockKs)
+			#expect(await healed.publicKeys.devicePq?.base64 == res.devicePqPub)
+			let st = try VaultEngine.pqStatus(store: store)
+			#expect(!st.localPqKeyLost && st.localHasPqKey && st.localPublishedPqKey)
+
+			let again = try await VaultEngine.pqUpgrade(store: store, password: pw, keystore: unlockKs)
+			#expect(again.alreadyUpgraded && !again.replacedLostKey && again.devicePqPub == res.devicePqPub)
+
+			// A private key that is present but does not match the metadata is still corruption,
+			// and is never silently treated as lost.
+			let tampered = try VaultCrypto.generateXWing().publicKey.base64
+			try store.setMeta("devicePqPub", tampered)
+			await #expect(throws: VaultError.corrupt("devicePqPub")) {
+				try await VaultEngine.unlock(store: store, password: pw, keystore: unlockKs)
+			}
+			await #expect(throws: VaultError.corrupt("devicePqPub")) {
+				try await VaultEngine.pqUpgrade(store: store, password: pw, keystore: unlockKs)
+			}
+			#expect(try store.meta("devicePqPub") == tampered)
+		}
+	}
+
+	@Test func pqStatusAndPqUpgradeCLIReportLostKey() async throws {
+		let h = NSTemporaryDirectory() + "vault-pq-lost-\(UUID().uuidString)"
+		defer { try? FileManager.default.removeItem(atPath: h) }
+		try FileManager.default.createDirectory(atPath: h + "/vaults", withIntermediateDirectories: true)
+		let env = ["VAULT_HOME": h]
+
+		let store = try Store(path: h + "/vaults/lost.db")
+		_ = try await VaultEngine.initialize(store: store, password: pw, kdf: fastKdf)
+		let stalePub = try #require(try store.meta("devicePqPub"))
+		try await oldClientSetKeystore(store, enable: false, keystore: MemKeyStore())
+		_ = try await VaultEngine.unlock(store: store, password: pw)
+		store.close()
+
+		let text = await VaultCommands.execute(["--vault", "lost", "pq-status"], environment: env)
+		#expect(text.exitCode == 0)
+		#expect(text.stdout.contains("local PQ key: lost, run pq-upgrade"))
+		#expect(!text.stdout.contains(stalePub))
+		let lostJSON = await VaultCommands.execute(["--json", "--vault", "lost", "pq-status"], environment: env)
+		let lj = try JSONValue.parse(lostJSON.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+		#expect(lj["localPqKeyLost"] == .bool(true))
+		#expect(lj["localHasPqKey"] == .bool(false))
+		#expect(lj["allActivePqReady"] == .bool(false))
+
+		let up = await VaultCommands.execute(
+			["--json", "--passphrase-stdin", "--vault", "lost", "pq-upgrade"], secrets: ["pq-test-pw"], environment: env)
+		#expect(up.exitCode == 0, "\(up.stdout) \(up.stderr)")
+		let uj = try JSONValue.parse(up.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+		#expect(uj["replacedLostKey"] == .bool(true))
+		#expect(uj["alreadyUpgraded"] == .bool(false))
+		#expect(uj["devicePqPub"]?.string != stalePub)
+
+		let after = await VaultCommands.execute(["--json", "--vault", "lost", "pq-status"], environment: env)
+		let aj = try JSONValue.parse(after.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+		#expect(aj["localPqKeyLost"] == .bool(false))
+		#expect(aj["localHasPqKey"] == .bool(true))
+		#expect(aj["localPublishedPqKey"] == .bool(true))
+	}
+}
