@@ -143,6 +143,48 @@ import Testing
 		#expect(throws: JSONError.self) { try JSONValue.parse("1 2") }
 	}
 
+	@Test func numberGrammarMatchesRFC8259() throws {
+		// Valid zero and non-zero forms (matching JS JSON.parse).
+		#expect(try JSONValue.parse("0") == .int(0))
+		#expect(try JSONValue.parse("-0") == .int(0))
+		#expect(try JSONValue.parse("0.5") == .double(0.5))
+		#expect(try JSONValue.parse("-0.5") == .double(-0.5))
+		#expect(try JSONValue.parse("0.05") == .double(0.05))
+		#expect(try JSONValue.parse("0e1") == .double(0))
+		#expect(try JSONValue.parse("0E+01") == .double(0))
+		#expect(try JSONValue.parse("-0e0") == .double(0))
+		#expect(try JSONValue.parse("10") == .int(10))
+		#expect(try JSONValue.parse("-10") == .int(-10))
+		#expect(try JSONValue.parse("2.0") == .double(2))
+		#expect(try JSONValue.parse("2e0") == .double(2))
+
+		// Leading zeros and malformed numbers are syntax errors per RFC 8259.
+		for bad in [
+			"00",
+			"-00",
+			"01",
+			"-01",
+			"02",
+			"00.5",
+			"01.5",
+			"-01.5",
+			"01e1",
+			"00e0",
+			#"{"v":02,"box":"AAAA"}"#,
+			"+1",
+			".5",
+			"-",
+			"-.5",
+			"1.",
+			"1e",
+			"1e+",
+		] {
+			#expect(throws: JSONError.syntax, "expected syntax error for \(bad)") {
+				try JSONValue.parse(bad)
+			}
+		}
+	}
+
 	@Test func lenientBase64MatchesNode() {
 		#expect(Data(base64: "aGk").count == 2)  // missing padding
 		#expect(Data(base64: "aG k=\n") == Data("hi".utf8))  // whitespace ignored

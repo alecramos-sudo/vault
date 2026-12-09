@@ -28,7 +28,8 @@ export type SealedGrantV2 = {
 
 export type SealedGrant = SealedGrantV1 | SealedGrantV2;
 
-export const isSealedGrantV2 = (g: SealedGrant): g is SealedGrantV2 => "v" in g && g.v === 2;
+export const isSealedGrantV2 = (g: SealedGrant): g is SealedGrantV2 =>
+	Object.hasOwn(g, "v") && "v" in g && g.v === 2;
 
 // A SealedBox is an AeadBox plus an ephemeral pubkey, so its base64 form is the
 // shared encodeBox shape with ephPub alongside.
@@ -75,20 +76,27 @@ export type RotationRecord = {
 
 export const keyCommit = (key: Buffer): string => sha256(key).toString("hex");
 
-export const rotationBytes = (r: Omit<RotationRecord, "sig">): Buffer =>
-	Buffer.from(
+const canonicalGrant = (g: SealedGrant): SealedGrant =>
+	isSealedGrantV2(g) ? { v: 2, box: g.box } : { ephPub: g.ephPub, iv: g.iv, ct: g.ct, tag: g.tag };
+
+export const rotationBytes = (r: Omit<RotationRecord, "sig">): Buffer => {
+	const grants: Record<string, SealedGrant> = Object.fromEntries(
+		Object.entries(r.grants).map(([recipient, g]) => [recipient, canonicalGrant(g)]),
+	);
+	return Buffer.from(
 		JSON.stringify({
 			epoch: r.epoch,
 			baseEpoch: r.baseEpoch,
 			hlc: r.hlc,
 			deviceId: r.deviceId,
 			keyCommit: r.keyCommit,
-			grants: r.grants,
+			grants,
 			observed: r.observed,
 			signerId: r.signerId,
 		}),
 		"utf8",
 	);
+};
 
 // Ed25519 results memoized by (key, sig, signed-bytes digest): every sync
 // re-checks the same growing set of records several times (import, recovery,
