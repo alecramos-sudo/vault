@@ -6,11 +6,13 @@ import QtQuick.Controls
 ComboBox {
     id: combo
 
+    readonly property int chevronReserve: Math.max(28, Math.round(13 * theme.textScale) + 15)
+
     font.family: theme.fontFamily
     font.pixelSize: Math.round(13 * theme.textScale)
     implicitHeight: Math.round(36 * theme.textScale)
-    leftPadding: 12
-    rightPadding: 28
+    leftPadding: LayoutMirroring.enabled ? chevronReserve : 12
+    rightPadding: LayoutMirroring.enabled ? 12 : chevronReserve
 
     background: Rectangle {
         implicitHeight: Math.round(36 * theme.textScale)
@@ -40,16 +42,20 @@ ComboBox {
 
     delegate: ItemDelegate {
         id: row
+        objectName: "comboRow_" + row.index
         required property int index
         required property var modelData
-        width: combo.width
+        width: ListView.view ? ListView.view.width : combo.width
         height: Math.round(32 * theme.textScale)
         highlighted: combo.highlightedIndex === index
         hoverEnabled: true
 
         contentItem: VaultText {
             text: row.modelData
-            color: combo.currentIndex === row.index ? theme.accent : theme.foreground
+            color: combo.currentIndex === row.index ? theme.accent
+                 : row.highlighted ? theme.brightForeground
+                 : theme.foreground
+            font.weight: combo.currentIndex === row.index ? Font.DemiBold : Font.Normal
             horizontalAlignment: Text.AlignLeft
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight
@@ -58,8 +64,11 @@ ComboBox {
         background: Rectangle {
             radius: Math.min(4, theme.radius)
             color: combo.currentIndex === row.index ? Qt.alpha(theme.accent, 0.16)
+                 : row.highlighted ? Qt.alpha(theme.foreground, 0.12)
                  : row.hovered ? Qt.alpha(theme.foreground, 0.06)
                  : "transparent"
+            border.width: row.highlighted ? 1 : 0
+            border.color: row.highlighted ? Qt.alpha(theme.accent, 0.85) : "transparent"
         }
     }
 

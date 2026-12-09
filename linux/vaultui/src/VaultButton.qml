@@ -25,7 +25,7 @@ AbstractButton {
         ? Math.max(Math.round(28 * theme.textScale), Math.ceil(row.implicitHeight) + 6)
         : Math.max(Math.round(36 * theme.textScale), Math.ceil(row.implicitHeight) + 12)
     hoverEnabled: true
-    focusPolicy: Qt.NoFocus
+    focusPolicy: Qt.TabFocus
     Accessible.name: text
 
     Keys.onShortcutOverride: (event) => event.accepted = !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))
@@ -53,7 +53,7 @@ AbstractButton {
             visible: button.activeFocus
             anchors.fill: parent
             anchors.margins: -3
-            radius: parent.radius + 3
+            radius: parent.radius > 0 ? parent.radius + 3 : 0
             color: "transparent"
             border.width: 2
             border.color: button.destructive || button.dangerGhost ? theme.red : theme.accent

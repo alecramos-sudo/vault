@@ -2435,6 +2435,133 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void windowDialogsKeyboardTabAndComboRtlHighlight() {
+        QTemporaryDir dir;
+        const QString langFile = dir.path() + "/language";
+        Translator translator(langFile);
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+
+        // VaultCombo reserves chevron padding on the right in LTR and on the left in RTL.
+        auto *vaultCombo = item(window->contentItem(), "vaultCombo");
+        QVERIFY(vaultCombo);
+        QVERIFY(vaultCombo->property("rightPadding").toReal() > vaultCombo->property("leftPadding").toReal());
+
+        QVERIFY(writeFile(langFile, "ar\n"));
+        QTRY_COMPARE(QGuiApplication::layoutDirection(), Qt::RightToLeft);
+        QTRY_VERIFY(vaultCombo->property("leftPadding").toReal() > vaultCombo->property("rightPadding").toReal());
+
+        QVERIFY(writeFile(langFile, "en\n"));
+        QTRY_COMPARE(QGuiApplication::layoutDirection(), Qt::LeftToRight);
+        QTRY_VERIFY(vaultCombo->property("rightPadding").toReal() > vaultCombo->property("leftPadding").toReal());
+
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        auto tabUntilFocused = [&](QQuickItem *target, int maxTabs) {
+            for (int i = 0; i < maxTabs; ++i) {
+                if (target->hasActiveFocus())
+                    return true;
+                QTest::keyClick(window, Qt::Key_Tab);
+                QCoreApplication::processEvents();
+            }
+            return target->hasActiveFocus();
+        };
+
+        // 1. Add dialog: Tab reaches Add button and Return submits it.
+        auto *addDialog = window->findChild<QObject *>("addDialog");
+        auto *addTitle = addDialog->findChild<QQuickItem *>("addTitleField");
+        auto *addType = addDialog->findChild<QQuickItem *>("addTypeCombo");
+        auto *addSubmit = addDialog->findChild<QQuickItem *>("addSubmitButton");
+        QVERIFY(addDialog && addTitle && addType && addSubmit);
+
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        addTitle->setProperty("text", "Keyboard Item");
+
+        // Verify keyboard highlight in VaultCombo popup distinguishes highlighted row from current row.
+        QVERIFY(tabUntilFocused(addType, 4));
+        auto *popup = addType->property("popup").value<QObject *>();
+        QVERIFY(popup);
+        QMetaObject::invokeMethod(popup, "open");
+        QTRY_VERIFY(popup->property("visible").toBool());
+        QCOMPARE(addType->property("currentIndex").toInt(), 0);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(addType->property("highlightedIndex").toInt(), 1);
+        QCOMPARE(addType->property("currentIndex").toInt(), 0);
+        auto *listView = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(listView);
+        QTRY_VERIFY(item(listView, "comboRow_0") && item(listView, "comboRow_1"));
+        auto *row0 = item(listView, "comboRow_0");
+        auto *row1 = item(listView, "comboRow_1");
+        QVERIFY(row0 && row1);
+        QVERIFY(!row0->property("highlighted").toBool());
+        QVERIFY(row1->property("highlighted").toBool());
+        auto *bg0 = row0->property("background").value<QQuickItem *>();
+        auto *bg1 = row1->property("background").value<QQuickItem *>();
+        QVERIFY(bg0 && bg1);
+        QVERIFY(bg1->property("color").value<QColor>().alphaF() > 0.0);
+        QVERIFY(bg1->property("color").value<QColor>() != bg0->property("color").value<QColor>());
+        QMetaObject::invokeMethod(popup, "close");
+        QTRY_VERIFY(!popup->property("visible").toBool());
+
+        addTitle->forceActiveFocus();
+        QVERIFY(tabUntilFocused(addSubmit, 16));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!addDialog->property("visible").toBool());
+        QTRY_COMPARE(backend.detailTitle(), QString("Keyboard Item"));
+        QTRY_VERIFY(backend.detailReady());
+
+        // 2. Edit dialog: Tab reaches Save button and Return submits it.
+        auto *editDialog = window->findChild<QObject *>("editDialog");
+        auto *editSave = editDialog->findChild<QQuickItem *>("editSaveButton");
+        QVERIFY(editDialog && editSave);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        QVERIFY(tabUntilFocused(editSave, 16));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!editDialog->property("visible").toBool());
+
+        // 3. Delete dialog: Tab reaches Remove button and Return confirms removal.
+        auto *deleteDialog = window->findChild<QObject *>("deleteDialog");
+        auto *confirmDelete = deleteDialog->findChild<QQuickItem *>("confirmDeleteButton");
+        QVERIFY(deleteDialog && confirmDelete);
+        QTest::keyClick(window, Qt::Key_Backspace, Qt::ControlModifier);
+        QTRY_VERIFY(deleteDialog->property("opened").toBool());
+        QVERIFY(tabUntilFocused(confirmDelete, 8));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!deleteDialog->property("visible").toBool());
+        QTRY_COMPARE(backend.totalItemCount(), 2);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(VaultTests)
