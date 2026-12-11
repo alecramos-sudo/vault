@@ -1,6 +1,6 @@
 # Password AutoFill on iPhone: design
 
-Status: proposal, revised after council round 1. Nothing here is built.
+Status: proposal, revised after council round 2. Nothing here is built.
 
 ## Goal
 
@@ -48,140 +48,189 @@ Other constraints:
 
 ## Recommended design: an AutoFill index
 
-### Source of the index: one read-only command
+### Which vault
+
+Settings → AutoFill names one vault. Only an unlock of that vault publishes; unlocking or
+syncing another vault never touches the index. Changing the AutoFill vault invalidates first.
+
+### Source of the index: one export command
 
 A new command, `autofill-export --json`, in the command layer (`VaultCommands`), not in
 VaultCore storage or crypto. It unlocks once and walks the existing `VaultEngine.listItems()`,
 which already materializes every live item with its id, fields and live password values. It
 returns, keyed by **item id**:
 
-- id, title, type, username, the single live password, the `totp` value, and the hostnames
-  derived from the item's `url` field (spec §ItemPayload);
+- id, title, type, username, the single live password, the `totp` value, and the hostname
+  derived from the item's `url` field (spec §ItemPayload; one `url`, so at most one hostname);
 - whether the item has conflicting live passwords (such items are left out of the index and
-  out of the suggestions until resolved in the app);
+  the suggestions until resolved in the app);
 - `deviceActive`: whether this device is an active member in the locally verified auth log
-  (`AuthLog.activeDeviceMember`), and the vault id.
+  (`AuthLog.activeDeviceMember`), the vault id, and each item's last-changed time.
 
-It is read-only, adds no stored state, and never prints anything the app's `get` doesn't
-already return. Only `login` items with a password are indexed; notes, cards and identities
-are not. Items with no usable website are still offered in the manual picker after Face ID,
-but never suggested; Settings shows how many items are indexed, unsuggested (no website) and
-held back (conflicting passwords).
+It adds no AutoFill state and prints nothing the app's `get` doesn't already return. Like
+every command it unlocks the vault, and unlock can already persist a recovery grant
+(`contributeRecovery()`), so it is "no new writes", not "no writes". Only `login` items with
+a password are indexed; notes, cards and identities are not. Items with no usable website are
+offered in the manual picker after Face ID but never suggested; Settings shows how many items
+are indexed, unsuggested (no website) and held back (conflicting passwords).
 
 Hostnames: only `http`/`https` URLs, host only (no user info, path, query or fragment),
-lower-cased, IDNA-normalized, at most a fixed number per item. Anything else yields no
-service identifier. The iPhone editor gains a "Website" row that writes `url`.
+lower-cased, IDNA-normalized. Anything else yields no service identifier.
+
+**Edits by item id.** The iPhone editor gains a "Website" row that writes `url`. Because titles
+are not unique and the engine's `get`, `edit` and `rm` resolve the first title match
+(`VaultEngine.swift:401`, `:421`, `:428`), the app moves to item-id selection: `get`, `edit`
+and `rm` gain `--id <itemId>` in the command layer, backed by an id lookup over the same
+materialized state. Same ops, same storage; only the selector changes.
 
 ### What is stored
 
 `autofill.index` in the App Group container (`group.media.peakperspective.vault`), written
-with `.completeFileProtection` to a staged file in the same directory and renamed into place:
+with `.completeFileProtection` to a staged file in the same directory (also complete
+protection) and renamed into place:
 
 ```
-header (authenticated):  format version, vault id, generation, key id, built-at,
-                         last successful sync, expires-at
-entries:                 one AES-256-GCM box per item, additional data = header digest ‖ item id
-  sealed entry body:     title, service hostnames, username, password, totp value
-  cleartext per entry:   item id, hostnames, username  (the same facts iOS's identity store holds)
+header:          format version, vault id, generation, key id, built-at,
+                 last verified sync, expires-at
+header tag:      HMAC-SHA256 over the header, key = HKDF(index key, "autofill/header/v1")
+per entry:       item id, and — only for suggested entries — hostname and username
+                 display box:  AES-256-GCM(title, username), AD = header digest ‖ item id ‖ "display"
+                 secret box:   AES-256-GCM(password, totp value), AD = header digest ‖ item id ‖ "secret"
 ```
 
-Each entry is sealed on its own, so a fill decrypts only the chosen credential. The index is
-capped (entry count and file size) and the reader checks the cap before allocating.
+The extension verifies the header tag before trusting any header field, then the boxes'
+additional data binds each box to that header and item. The picker opens only display boxes;
+a fill opens the one secret box it fills. Usernames of unsuggested items exist only inside
+display boxes; the cleartext fields of suggested entries are exactly what iOS's identity
+store already holds. The index is capped (entry count and file size) and the reader checks the
+cap before allocating.
 
 The **index key** is a random 256-bit key, drawn per generation, stored as a keychain generic
 password:
 
-- access group: the App Group (`group.media.peakperspective.vault`), set explicitly. The
-  app does **not** add a `keychain-access-groups` entitlement, so the app's default keychain
-  group, where the engine's Keychain-tier unlock key lands
-  (`DarwinKeychainKeyStore.put`), stays app-only;
-- `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` with access control `.biometryCurrentSet`:
-  this phone only, never in backups or iCloud Keychain; reading needs a Face ID (or Touch ID)
-  match from the currently enrolled set; a passcode alone cannot read it; enrolling a new face
-  invalidates it and the app rebuilds at its next unlock;
-- account name = key id, so a new key is added beside the old one, never updated in place.
+- service `media.peakperspective.vault.autofill-index`, account = key id, access group =
+  the App Group (`group.media.peakperspective.vault`); every add, read and delete is scoped by
+  service and group, and keys are only ever added or deleted, never updated;
+- access control from `SecAccessControlCreateWithFlags(nil,
+kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, …)` in
+  `kSecAttrAccessControl`: this phone only, never in backups or iCloud Keychain; reading
+  needs a Face ID (or Touch ID) match from the currently enrolled set; a passcode alone cannot
+  read it; enrolling a new face invalidates it and the app rebuilds at its next unlock.
 
-In Security-framework terms: `SecAccessControlCreateWithFlags(nil,
-kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, …)` goes in
-`kSecAttrAccessControl`, and every add, read and delete names `kSecAttrAccessGroup` = the App
-Group id, which both targets already hold through `com.apple.security.application-groups`.
-Using the App Group rather than a `keychain-access-groups` entry is deliberate: Apple's rule is
-that the first `keychain-access-groups` entry becomes the default group, and an App Group never
-does, so no existing keychain write changes place.
+Using the App Group as the access group, with no `keychain-access-groups` entitlement, is
+deliberate: Apple's rule is that the first `keychain-access-groups` entry becomes the default
+group and an App Group never does, so the engine's Keychain-tier unlock key
+(`DarwinKeychainKeyStore.put`, no explicit group) stays in the app-only group.
 
 AutoFill can only be turned on when biometrics are enrolled.
+
+### Freshness and removal
+
+A phone learns it was removed only from a **successful** sync: a refused or failed sync throws
+before anything is imported (`RelaySync.swift:156`, before `importAuth` at `:194`), and unlock
+reads only the local log. So:
+
+- For a vault with a relay, `last verified sync` is the time of the last successful sync,
+  and `expires-at` is 14 days after it. Unlocks and failed syncs **do not** extend it. With
+  AutoFill on, the app attempts a sync at every unlock of the AutoFill vault.
+- When AutoFill is first turned on and no sync has succeeded yet, `expires-at` is 14 days
+  after turning it on, not renewed.
+- For a vault with no relay (no other device can remove this one), each unlock extends it.
+- When a successful sync imports this device's removal, `deviceActive` is false and the app
+  invalidates at once.
+- Expiry uses the wall clock, which whoever holds the unlocked phone can move: it is a
+  best-effort bound, not a guarantee.
 
 ### Publishing and invalidating, in order
 
 One app-side actor serializes every publish and invalidation, each tagged with a generation;
 a publish that finishes after a newer generation, or after opt-out, is discarded.
 
-Publish (after unlock, add, edit, delete, and after **every** sync attempt, success or not):
+Publish triggers: unlock of the AutoFill vault, add, edit, delete, every sync attempt (to
+refresh content; only a successful one refreshes `last verified sync`), and the
+`requestToTurnOnCredentialProviderExtension` callback confirming AutoFill was turned on.
 
 1. Run `autofill-export`. If `deviceActive` is false, run **invalidate** instead and stop.
-2. Draw a key and key id; add the keychain item.
-3. Write the staged file; rename it over `autofill.index`.
-4. Replace the identities in `ASCredentialIdentityStore` (passwords and one-time codes).
-5. Delete older key ids.
+2. If the new set **withdraws** anything the current index holds (an item deleted, its
+   hostname or username changed, it became conflicted, or it lost its password or TOTP
+   value), run **invalidate** first. Until the new generation lands, nothing fills.
+3. Draw a key and key id; add the keychain item.
+4. Write the staged file; rename it over `autofill.index`.
+5. Replace every identity in one call, passwords and one-time codes together
+   (`replaceCredentialIdentities(_:)` with `[ASCredentialIdentity]`, iOS 17+; the
+   password-only variant would drop the one-time-code identities).
+6. Delete older key ids.
 
-Invalidate (opt-out in the app, AutoFill turned off in iOS Settings, vault switched, device
-removed, or expiry reached):
+Invalidate (opt-out in the app, AutoFill turned off in iOS Settings, AutoFill vault changed,
+device removed, expiry reached, or a withdrawing publish):
 
 1. Delete every index key (the index becomes unreadable at once).
 2. Delete the file.
 3. Remove all identities.
 
-A crash between steps fails closed: a file with no key is unreadable, and a stale identity is
-rejected at fill time (below). The app checks `ASCredentialIdentityStore.getState` at each
-unlock: if the provider was turned off in iOS Settings (which clears the store), it
-invalidates; if turned back on, it republishes.
-
-**Expiry.** `expires-at` is 14 days after the last successful sync or unlock. The extension
-refuses an expired index and tells the user to open the app. This bounds how long a lost or
-removed phone keeps a working index.
+A crash between steps fails closed: a file with no key is unreadable, a withdrawn credential
+was made unreadable before anything else changed, and a stale identity is rejected at fill time
+(below). The app checks `ASCredentialIdentityStore.getState` at each unlock: if the provider
+was turned off in iOS Settings (which clears the store), it invalidates; if turned back on, it
+republishes.
 
 ### Suggestions in the password bar
 
-One `ASPasswordCredentialIdentity` per distinct (hostname, username) and one
-`ASOneTimeCodeCredentialIdentity` per hostname with a TOTP secret, with record identifier =
-item id. The one-time-code label is a fixed non-secret string ("One-time code"), never the
-item title. iOS stores these identities itself: they reveal **hostnames and usernames,
-never titles, passwords or seeds**. The README says so.
+- Passwords: one `ASPasswordCredentialIdentity` per suggested item (hostname, username,
+  record identifier = item id). Two items with the same hostname and username both appear;
+  `rank` puts the most recently changed first.
+- One-time codes: one `ASOneTimeCodeCredentialIdentity` per suggested item with a TOTP value
+  (hostname, record identifier = item id), labelled with the item's username, or "One-time
+  code" when it has none. Never the title.
+
+iOS stores these identities itself: they reveal **hostnames and usernames, never titles,
+passwords or seeds**. The README says so.
 
 ### Extension flows
 
 - `provideCredentialWithoutUserInteraction(for:)`: always cancels with
   `userInteractionRequired`, so no fill is ever silent.
 - `prepareInterfaceToProvideCredential(for:)` (the QuickType tap): read the index key (Face
-  ID), check the header (vault id, generation, expiry), open only the entry for the record
-  identifier, verify its hostname, username and credential type still match the request, then
-  `completeRequest`. A missing or changed entry returns `credentialIdentityNotFound`.
-- `prepareCredentialList(for:)` (the manual picker): Face ID first, then show matching
-  entries by title, decrypting only what is shown. No titles appear before Face ID.
+  ID); verify the header tag, the vault id against the AutoFill vault the app recorded in the
+  App Group, and expiry; open only the entry's secret box for the record identifier; then
+  - password request: verify hostname, username and type match, and finish with
+    `completeRequest(withSelectedCredential:)`;
+  - one-time-code request: verify item id, hostname, request type and that a TOTP value is
+    present, and finish with `completeOneTimeCodeRequest(using:)`.
+
+  A missing or changed entry cancels with `credentialIdentityNotFound`.
+
+- `prepareCredentialList(for:)` and `prepareOneTimeCodeCredentialList(for:)` (the manual
+  picker): Face ID first, then list matching entries by opening display boxes only. On
+  selection, re-check that the key id still exists in the keychain (an attribute-only query,
+  no second prompt) before opening that entry's secret box, so a picker left open across an
+  invalidation cannot fill.
 - Unreadable states: phone locked (file or key unavailable), biometrics changed (the key is
   gone), index expired, or vault id mismatch. Each shows a specific message ("Unlock your
   iPhone", "Open Vault to turn AutoFill back on") and cancels; never an empty list.
-- One-time codes (`ProvidesOneTimeCodes`): `prepareOneTimeCodeCredentialList(for:)` and the
-  same verified path, completing with `completeOneTimeCodeRequest(using:)`. Codes come from
-  the full `totp` value (base32 or `otpauth://` with algorithm, digits and period).
+- Codes come from the full `totp` value (base32 or `otpauth://` with algorithm, digits and
+  period).
 
-**TOTP without the engine.** TOTP lives in VaultCore next to the KDF and engine
-(`TOTP.swift` takes its default clock from `HLCCodec`). It moves, unchanged and with its RFC
-6238 vectors, into a small `VaultTOTP` target that VaultCore depends on, and the extension links
-only `VaultTOTP`. That is a code move with no behavior change; its tests stay green.
+**TOTP without the engine.** TOTP lives in VaultCore next to the KDF and engine. It moves
+into a `VaultTOTP` target with its own library product: the RFC 6238/4226 code, base32 and
+`otpauth://` parsing move unchanged; the one line that takes the default clock from
+`HLCCodec` (`TOTP.swift:95`) takes it from `Date` in milliseconds instead (the same value
+`HLCCodec.nowMillis()` returns). VaultCore depends on `VaultTOTP`; `Commands.swift` and
+`CryptoTests.swift` import it; the vectors stay in `crypto.json`, unchanged and green. The
+extension links only `VaultTOTP`.
 
-Plaintext lifetime: decrypted buffers are scrubbed where they are `Data`, but Swift `String`
-and `ASPasswordCredential` values cannot be reliably wiped (spec §15.7), so this is best
-effort, limited by decrypting one entry per fill.
+Plaintext lifetime: decrypted `Data` buffers are scrubbed, but Swift `String` and
+`ASPasswordCredential` values cannot be reliably wiped (spec §15.7), so this is best effort,
+limited by opening one secret box per fill.
 
 ### Threat model change
 
-| Asset                                                   | Today (app only)                                                                      | With AutoFill on                                                                             |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Passwords and TOTP seeds of indexed items, on the phone | Need the device passphrase **and** (if enabled) the Secure Enclave with user presence | Also readable by anyone who passes **Face ID on this phone**, for up to 14 days without sync |
-| Item titles                                             | Inside the encrypted replica                                                          | Also inside the sealed index entries                                                         |
-| Hostnames and usernames                                 | Inside the encrypted replica                                                          | Also in iOS's credential identity store and in the index's cleartext entry fields            |
-| A removed device                                        | Locked out of new data after rotation                                                 | Invalidated at its next sync attempt or unlock; otherwise unusable after expiry              |
+| Asset                                                   | Today (app only)                                                                      | With AutoFill on                                                                                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Passwords and TOTP seeds of indexed items, on the phone | Need the device passphrase **and** (if enabled) the Secure Enclave with user presence | Also readable by anyone who passes **Face ID on this phone**, until 14 days after the last successful sync (best effort, wall clock) |
+| Item titles, and usernames of unsuggested items         | Inside the encrypted replica                                                          | Also inside sealed display boxes                                                                                                     |
+| Hostnames and usernames of suggested items              | Inside the encrypted replica                                                          | Also in iOS's credential identity store and in the index's cleartext entry fields                                                    |
+| A removed device                                        | Locked out of new data after rotation                                                 | Invalidated at its first successful sync after the removal; otherwise unusable after expiry                                          |
 
 This is the trade every iOS AutoFill password manager makes, which is why AutoFill is opt-in.
 A passcode alone never opens the index.
@@ -192,11 +241,12 @@ A passcode alone never opens the index.
   Info.plist declaring `com.apple.authentication-services-credential-provider-ui`,
   `ProvidesPasswords` and `ProvidesOneTimeCodes`, and `NSFaceIDUsageDescription`; the App
   Group on both targets, the AutoFill entitlement on both, the index writer (app) and reader
-  (extension) in a small shared folder, a Settings switch that also calls
-  `ASSettingsHelper.requestToTurnOnCredentialProviderExtension`, and a Website row in the
-  editor.
-- `swift/`: the read-only `autofill-export` command, and the `VaultTOTP` target split. No
-  change to storage, the auth log, crypto primitives, sync or test vectors.
+  (extension) in a small shared folder, Settings → AutoFill (switch, vault choice, counts)
+  calling `ASSettingsHelper.requestToTurnOnCredentialProviderExtension`, a Website row in
+  the editor, and item-id selection for detail, edit and delete.
+- `swift/`: the `autofill-export` command, `--id` selectors for `get`, `edit` and `rm`,
+  and the `VaultTOTP` target split. No change to storage, the auth log, crypto primitives,
+  sync or test vectors.
 - Apple setup: the App Group through the `asc` web session; the AutoFill capability and the
   extension ID through automatic signing (already registered by build 2).
 
