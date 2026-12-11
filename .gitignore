@@ -25,3 +25,4 @@ swift/.swiftpm
 macos/vault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
 ios/vault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
 ios/build/
+ios/VaultRelease.xcodeproj/

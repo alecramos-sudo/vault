@@ -11,7 +11,7 @@ struct UnlockView: View {
 	@FocusState private var passphraseFocused: Bool
 
 	private enum Sheet: String, Identifiable {
-		case create, enroll, relay
+		case create, enroll, settings
 		var id: String { rawValue }
 	}
 
@@ -49,7 +49,7 @@ struct UnlockView: View {
 							sheet = .enroll
 						}
 						Divider()
-						Button("Relay settings…", systemImage: "antenna.radiowaves.left.and.right") { sheet = .relay }
+						Button("Settings…", systemImage: "gearshape") { sheet = .settings }
 					} label: {
 						Label("Set up", systemImage: "ellipsis.circle")
 					}
@@ -59,7 +59,7 @@ struct UnlockView: View {
 				switch which {
 				case .create: CreateVaultView()
 				case .enroll: EnrollmentView(role: .newDevice)
-				case .relay: RelaySettingsView(settings: state.relay)
+				case .settings: SettingsView()
 				}
 			}
 		}

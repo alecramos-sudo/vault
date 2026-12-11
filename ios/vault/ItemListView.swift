@@ -8,7 +8,7 @@ struct ItemListView: View {
 	@State private var keystoreNote: String?
 
 	private enum Sheet: String, Identifiable {
-		case add, authorize, relay
+		case add, authorize, settings
 		var id: String { rawValue }
 	}
 
@@ -58,7 +58,7 @@ struct ItemListView: View {
 				switch which {
 				case .add: ItemEditorView(mode: .add)
 				case .authorize: EnrollmentView(role: .authorize)
-				case .relay: RelaySettingsView(settings: state.relay)
+				case .settings: SettingsView()
 				}
 			}
 			.confirmationDialog(
@@ -90,7 +90,7 @@ struct ItemListView: View {
 						if let provider = await state.enableKeystore() { keystoreNote = "Keystore enabled → \(provider)" }
 					}
 				}
-				Button("Relay settings…", systemImage: "antenna.radiowaves.left.and.right") { sheet = .relay }
+				Button("Settings…", systemImage: "gearshape") { sheet = .settings }
 				Divider()
 				Button("Switch vault / lock", systemImage: "lock.rotation") { state.lock() }
 			} label: {

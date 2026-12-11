@@ -60,7 +60,7 @@ final class RelaySettings {
 	@ObservationIgnored private let defaults: UserDefaults
 	@ObservationIgnored private let keychain: RelayKeychain
 
-	init(defaults: UserDefaults = .standard, keychainService: String = "dev.vault.relay") {
+	init(defaults: UserDefaults = .standard, keychainService: String = "media.peakperspective.vault.relay") {
 		self.defaults = defaults
 		keychain = RelayKeychain(service: keychainService)
 		url = defaults.string(forKey: "relay.url") ?? ""

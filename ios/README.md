@@ -58,9 +58,31 @@ Debug-only launch arguments:
   the phone has no vaults, then leaves it locked.
 - `-VaultIdleTimeout <seconds>` shortens the idle lock.
 
-## Running on a phone
+## Feedback
 
-The project uses automatic signing with no team set. To run on a device, choose your team
-in Xcode (Signing & Capabilities). The Data Protection entitlement then needs that team's
-provisioning profile. Face ID, the Secure Enclave key and the camera scanner only run on a
-real phone.
+Settings → Feedback files a GitHub issue in this repository through feedback-kit's Worker.
+feedback-kit is a private package, so the committed project doesn't reference it: CI and
+contributors build without it, and the feedback section is compiled out
+(`#if canImport(FeedbackKit)`). Because the issues are public, the form has no email field
+and warns against pasting secrets.
+
+## Release (TestFlight)
+
+`release.sh` runs one step at a time, so the exact IPA can be approved before upload:
+
+```sh
+TEAM_ID=<team> ./release.sh archive    # links FeedbackKit via a generated VaultRelease.xcodeproj
+TEAM_ID=<team> ./release.sh export     # app-store-connect IPA, automatic signing
+./release.sh inspect                   # signature, profile, entitlements, versions, SHA-256
+./release.sh validate                  # needs the App Store Connect record
+ASC_APP_ID=<id> ./release.sh upload
+```
+
+`archive` exports feedback-kit's `main` from a local checkout (`FEEDBACK_KIT_DIR`, default
+`~/Projects/feedback-kit`) into `build/feedback-kit`. Signing uses Xcode's signed-in
+account; validation and upload use the `asc` CLI's stored key. Bump
+`CURRENT_PROJECT_VERSION` for every new build.
+
+To run a Debug build on your own phone instead, pick your team in Xcode (Signing &
+Capabilities). Face ID, the Secure Enclave key and the camera scanner only run on a real
+phone.
