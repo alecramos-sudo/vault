@@ -11,7 +11,7 @@ struct VaultMainView: View {
 	@State private var showAdd = false
 
 	private enum Sheet: String, Identifiable {
-		case enroll, addPerson, relay
+		case enroll, addPerson, relay, pq
 		var id: String { rawValue }
 	}
 	@State private var sheet: Sheet?
@@ -36,6 +36,7 @@ struct VaultMainView: View {
 								if let p = await state.enableKeystore() { keystoreNote = "keystore enabled → \(p)" }
 							}
 						}
+						Button("Post-quantum keys…") { sheet = .pq }
 						Button("Relay settings…") { sheet = .relay }
 						Divider()
 						Button("Switch vault / lock") { state.lock() }
@@ -54,13 +55,14 @@ struct VaultMainView: View {
 				ContentUnavailableView("Select an item", systemImage: "key")
 			}
 		}
-		.safeAreaInset(edge: .bottom) { SyncStatusBar(keystoreNote: keystoreNote) }
+		.safeAreaInset(edge: .bottom) { SyncStatusBar(keystoreNote: keystoreNote, showPQ: { sheet = .pq }) }
 		.sheet(isPresented: $showAdd) { AddItemView() }
 		.sheet(item: $sheet) { which in
 			switch which {
 			case .enroll: EnrollmentView(initialRole: .authorize, allowRoleSwitch: false)
 			case .addPerson: SharingView(role: .addPerson)
 			case .relay: RelaySettingsView(settings: state.relay)
+			case .pq: PQStatusView()
 			}
 		}
 		.task { await state.refresh() }
@@ -70,6 +72,7 @@ struct VaultMainView: View {
 struct SyncStatusBar: View {
 	@EnvironmentObject private var state: AppState
 	let keystoreNote: String?
+	let showPQ: () -> Void
 
 	var body: some View {
 		HStack {
@@ -78,6 +81,12 @@ struct SyncStatusBar: View {
 			Spacer()
 			if let error = state.errorMessage {
 				Text(error).font(.callout).foregroundStyle(.red).lineLimit(1)
+			}
+			if state.pqStatus?.localState.needsUpgrade == true {
+				Button(action: showPQ) {
+					Label("Upgrade keys", systemImage: "exclamationmark.shield")
+				}
+				.help("This Mac's post-quantum key needs an upgrade")
 			}
 			Button("Sync") { Task { await state.sync() } }
 		}
