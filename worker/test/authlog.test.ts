@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
 	admissible,
@@ -12,6 +13,9 @@ import {
 	type LogEntry,
 	type EntryBody,
 	deviceIdOf,
+	MAX_RETAINED_ANCESTORS,
+	MAX_RETAINED_DEPTH,
+	MAX_RETAINED_ENTRY_BYTES,
 } from "../src/core/authlog.ts";
 import * as crypto from "../src/core/crypto.ts";
 
@@ -730,4 +734,393 @@ test("forward-compat: unknown future entry signed by active device is admitted a
 	assert.equal(m.appliedHashes.has(future.hash), false);
 	assert.equal(m.appliedHashes.has(bob.hash), true);
 	assert.equal(m.members.get("bob")!.active, true);
+});
+
+// ---------------------------------------------------------------------------
+// Causal revocation. A removed device can sign a new entry whose parents predate
+// its removal and retry (here: a nonce field) until the entry's hash sorts ahead
+// of the removal. Replay must reject it anyway: once a removal of X applies, X's
+// entries count only if they are ancestors of that removal.
+
+const pqKey = (fill: number) => Buffer.alloc(XWING_PUB_BYTES, fill).toString("base64");
+
+const grindBefore = (
+	parents: string[],
+	body: EntryBody,
+	signerId: string,
+	signerKind: "user" | "device",
+	priv: Buffer,
+	before: string,
+): LogEntry => {
+	for (let n = 0; n < 10_000; n++) {
+		const e = makeEntry(
+			parents,
+			{ ...body, n } as unknown as EntryBody,
+			signerId,
+			signerKind,
+			priv,
+		);
+		if (e.hash < before) return e;
+	}
+	throw new Error("grind failed");
+};
+
+const shuffled = <T>(xs: T[]): T[] => {
+	const a = [...xs];
+	for (let i = a.length - 1; i > 0; i--) {
+		const j = Math.floor(Math.random() * (i + 1));
+		[a[i], a[j]] = [a[j]!, a[i]!];
+	}
+	return a;
+};
+
+const revocationFixture = (aliceRole: "admin" | "member" = "admin") => {
+	const o = ownerRoot(id());
+	const alice = addMember(o.chain, o, "alice", id(), aliceRole);
+	const bob = addMember(alice.chain, o, "bob", id(), "admin");
+	const base = bob.chain;
+	const removal = makeEntry(
+		heads(base),
+		{ type: "remove-device", userId: "alice", deviceId: alice.deviceId },
+		o.deviceId,
+		"device",
+		o.priv,
+	);
+	return { o, alice, bob, base, removal };
+};
+
+test("revocation: a removed admin device cannot mint an admin by sorting ahead of its removal", () => {
+	const { alice, base, removal } = revocationFixture();
+	const mallory = id();
+	const mint = grindBefore(
+		heads(base),
+		userBody("mallory", mallory, "admin"),
+		alice.deviceId,
+		"device",
+		alice.priv,
+		removal.hash,
+	);
+	assert.ok(mint.hash < removal.hash, "the forged entry sorts ahead of the removal");
+	const mDev = id();
+	const boot = enroll(
+		[...base, removal, mint],
+		"mallory",
+		mDev,
+		"mallory",
+		"user",
+		mallory.sign.privateKey,
+	);
+	const all = boot.chain;
+	for (const entries of [all, [...all].reverse(), shuffled(all)]) {
+		const m = replay(entries, "v1");
+		assert.equal(m.appliedHashes.has(removal.hash), true);
+		assert.equal(m.appliedHashes.has(mint.hash), false, "the concurrent add-user is rejected");
+		assert.equal(m.members.get("mallory")?.active ?? false, false, "no new admin account");
+		assert.equal(deviceSignKey(m, boot.deviceId), undefined);
+	}
+	const fresh = all.slice(base.length);
+	assert.deepEqual(admissible(fresh, base, "v1").map(entryHash), [removal.hash]);
+});
+
+{
+	type Case = {
+		name: string;
+		build: (f: ReturnType<typeof revocationFixture>) => {
+			body: EntryBody;
+			signerId: string;
+			priv: Buffer;
+			extraBase?: LogEntry[];
+			check: (m: ReturnType<typeof replay>) => void;
+		};
+	};
+	const cases: Case[] = [
+		{
+			name: "set-device-pq",
+			build: ({ alice }) => ({
+				body: {
+					type: "set-device-pq",
+					userId: "alice",
+					deviceId: alice.deviceId,
+					devicePqPub: pqKey(7),
+				},
+				signerId: alice.deviceId,
+				priv: alice.priv,
+				check: () => {},
+			}),
+		},
+		{
+			name: "add-device (sibling enrollment)",
+			build: ({ alice }) => {
+				const n = id();
+				const nId = deviceIdOf(n.sign.publicKey.toString("base64"));
+				return {
+					body: {
+						type: "add-device",
+						userId: "alice",
+						deviceId: nId,
+						deviceSignPub: n.sign.publicKey.toString("base64"),
+						deviceEncPub: n.enc.publicKey.toString("base64"),
+					},
+					signerId: alice.deviceId,
+					priv: alice.priv,
+					check: (m) => {
+						assert.equal(m.members.get("alice")!.devices.has(nId), false);
+						assert.equal(m.members.get("alice")!.pendingDevices.has(nId), false);
+					},
+				};
+			},
+		},
+		{
+			name: "add-user (member)",
+			build: ({ alice }) => ({
+				body: userBody("eve", id(), "member"),
+				signerId: alice.deviceId,
+				priv: alice.priv,
+				check: (m) => assert.equal(m.members.has("eve"), false),
+			}),
+		},
+		{
+			name: "remove-user (of an honest admin)",
+			build: ({ alice }) => ({
+				body: { type: "remove-user", userId: "bob" },
+				signerId: alice.deviceId,
+				priv: alice.priv,
+				check: (m) => assert.equal(m.members.get("bob")!.active, true),
+			}),
+		},
+		{
+			name: "remove-device (of an honest admin's device)",
+			build: ({ alice, bob }) => ({
+				body: { type: "remove-device", userId: "bob", deviceId: bob.deviceId },
+				signerId: alice.deviceId,
+				priv: alice.priv,
+				check: (m) => assert.ok(deviceSignKey(m, bob.deviceId)),
+			}),
+		},
+	];
+	for (const c of cases)
+		test(`revocation: a removed device's concurrent ${c.name} is rejected`, () => {
+			const f = revocationFixture();
+			const spec = c.build(f);
+			const e = grindBefore(
+				heads(f.base),
+				spec.body,
+				spec.signerId,
+				"device",
+				spec.priv,
+				f.removal.hash,
+			);
+			const all = [...f.base, f.removal, e];
+			for (const entries of [all, [...all].reverse(), shuffled(all)]) {
+				const m = replay(entries, "v1");
+				assert.equal(m.appliedHashes.has(f.removal.hash), true, c.name);
+				assert.equal(m.appliedHashes.has(e.hash), false, `${c.name}: concurrent entry rejected`);
+				spec.check(m);
+			}
+			assert.deepEqual(
+				admissible([f.removal, e], f.base, "v1").map(entryHash),
+				[f.removal.hash],
+				c.name,
+			);
+		});
+}
+
+test("revocation: a removed pending device cannot prove itself ahead of its removal", () => {
+	const o = ownerRoot(id());
+	const w = id();
+	const wId = deviceIdOf(w.sign.publicKey.toString("base64"));
+	const base = add(
+		o.chain,
+		{
+			type: "add-device",
+			userId: "owner",
+			deviceId: wId,
+			deviceSignPub: w.sign.publicKey.toString("base64"),
+			deviceEncPub: w.enc.publicKey.toString("base64"),
+		},
+		o.deviceId,
+		"device",
+		o.priv,
+	);
+	const removal = makeEntry(
+		heads(base),
+		{ type: "remove-device", userId: "owner", deviceId: wId },
+		o.deviceId,
+		"device",
+		o.priv,
+	);
+	const prove = grindBefore(
+		heads(base),
+		{ type: "prove-device", userId: "owner", deviceId: wId },
+		wId,
+		"device",
+		w.sign.privateKey,
+		removal.hash,
+	);
+	const m = replay([...base, removal, prove], "v1");
+	assert.equal(m.appliedHashes.has(prove.hash), false);
+	assert.equal(m.deviceKeys.has(wId), false, "the key never became a proven device key");
+});
+
+test("revocation: a removed device's entries before its removal still count", () => {
+	const { o, alice, base } = revocationFixture();
+	// alice adds carol, then the owner removes alice ON TOP of that entry.
+	const withCarol = add(base, userBody("carol", id()), alice.deviceId, "device", alice.priv);
+	const carolAdd = withCarol[withCarol.length - 1]!;
+	const all = add(
+		withCarol,
+		{ type: "remove-device", userId: "alice", deviceId: alice.deviceId },
+		o.deviceId,
+		"device",
+		o.priv,
+	);
+	for (const entries of [all, [...all].reverse(), shuffled(all)]) {
+		const m = replay(entries, "v1");
+		assert.equal(m.appliedHashes.has(carolAdd.hash), true);
+		assert.equal(m.members.get("carol")!.active, true);
+		assert.equal(deviceSignKey(m, alice.deviceId), undefined);
+	}
+});
+
+test("admission keeps a rejected parent that a valid descendant needs (set-device-pq vs concurrent removal)", () => {
+	const { alice, bob, base, removal } = revocationFixture();
+	// alice publishes a PQ key concurrently with her removal; bob sees the PQ entry
+	// (not the removal) and adds carol on top of it.
+	let pq: LogEntry;
+	for (let n = 1; ; n++) {
+		pq = makeEntry(
+			heads(base),
+			{ type: "set-device-pq", userId: "alice", deviceId: alice.deviceId, devicePqPub: pqKey(n) },
+			alice.deviceId,
+			"device",
+			alice.priv,
+		);
+		if (pq.hash > removal.hash) break; // the order where today's replay drops it
+	}
+	const carol = makeEntry([pq.hash], userBody("carol", id()), bob.deviceId, "device", bob.priv);
+	const existing = [...base, removal];
+	const admitted = admissible([pq, carol], existing, "v1");
+	assert.deepEqual(admitted.map(entryHash), [pq.hash, carol.hash], "parent kept with its child");
+	const m = replay([...existing, ...admitted], "v1");
+	assert.equal(m.appliedHashes.has(pq.hash), false, "kept, but it does nothing on its own");
+	assert.equal(m.members.get("carol")!.active, true, "carol survives the next replay");
+	assert.equal(m.members.get("alice")!.devices.has(alice.deviceId), false);
+});
+
+test("admission retains a parent only if signed by a known key, from the same root, within the caps", () => {
+	const { alice, bob, base, removal } = revocationFixture();
+	const existing = [...base, removal];
+	const child = (parents: string[]) =>
+		makeEntry(
+			parents,
+			userBody(`u${parents.length}-${parents[0]!.slice(0, 6)}`, id()),
+			bob.deviceId,
+			"device",
+			bob.priv,
+		);
+	const pqBy = (parents: string[], n: number, signer = alice) =>
+		makeEntry(
+			parents,
+			{ type: "set-device-pq", userId: "alice", deviceId: signer.deviceId, devicePqPub: pqKey(n) },
+			signer.deviceId,
+			"device",
+			signer.priv,
+		);
+
+	// An unknown key: neither the parent nor its child is stored.
+	const s = id();
+	const junk = pqBy(heads(base), 1, {
+		chain: [],
+		deviceId: deviceIdOf(s.sign.publicKey.toString("base64")),
+		priv: s.sign.privateKey,
+	});
+	assert.deepEqual(admissible([junk, child([junk.hash])], existing, "v1"), []);
+
+	// A parent rooted in another vault's genesis is never retained.
+	const rival = makeEntry(
+		[],
+		genesis(id(), "owner", "other"),
+		"owner",
+		"user",
+		id().sign.privateKey,
+	);
+	assert.deepEqual(admissible([rival, child([rival.hash, ...heads(base)])], existing, "v1"), []);
+
+	// Oversized entries are not retained.
+	const big = makeEntry(
+		heads(base),
+		{
+			type: "set-device-pq",
+			userId: "alice",
+			deviceId: alice.deviceId,
+			devicePqPub: pqKey(3),
+			pad: "x".repeat(MAX_RETAINED_ENTRY_BYTES),
+		} as EntryBody,
+		alice.deviceId,
+		"device",
+		alice.priv,
+	);
+	assert.deepEqual(admissible([big, child([big.hash])], existing, "v1"), []);
+
+	// Depth: a chain of MAX_RETAINED_DEPTH rejected entries is kept; one more is not.
+	const chainOf = (len: number) => {
+		const out: LogEntry[] = [];
+		let parents = heads(base);
+		for (let i = 0; i < len; i++) {
+			const e = pqBy(parents, 10 + i);
+			out.push(e);
+			parents = [e.hash];
+		}
+		return out;
+	};
+	const deepOk = chainOf(MAX_RETAINED_DEPTH);
+	const okChild = child([deepOk[deepOk.length - 1]!.hash]);
+	assert.equal(admissible([...deepOk, okChild], existing, "v1").length, MAX_RETAINED_DEPTH + 1);
+	const tooDeep = chainOf(MAX_RETAINED_DEPTH + 1);
+	assert.deepEqual(
+		admissible([...tooDeep, child([tooDeep[tooDeep.length - 1]!.hash])], existing, "v1"),
+		[],
+	);
+
+	// Count: at most MAX_RETAINED_ANCESTORS rejected parents per admission.
+	const wide = Array.from({ length: MAX_RETAINED_ANCESTORS + 1 }, (_, i) =>
+		pqBy(heads(base), 100 + i),
+	);
+	assert.deepEqual(admissible([...wide, child(wide.map((e) => e.hash))], existing, "v1"), []);
+	const fits = wide.slice(0, MAX_RETAINED_ANCESTORS);
+	assert.equal(
+		admissible([...fits, child(fits.map((e) => e.hash))], existing, "v1").length,
+		MAX_RETAINED_ANCESTORS + 1,
+	);
+});
+
+test("frozen auth.json vectors replay to the reference membership", () => {
+	const v = JSON.parse(
+		readFileSync(new URL("../../protocol/vectors/auth.json", import.meta.url), "utf8"),
+	) as {
+		vaultId: string;
+		entries: LogEntry[];
+		linearized: string[];
+		membership: unknown;
+		membershipShuffled: unknown;
+	};
+	const summary = (m: ReturnType<typeof replay>) => ({
+		vaultId: m.vaultId,
+		members: [...m.members.values()].map((mem) => ({
+			userId: mem.userId,
+			role: mem.role,
+			active: mem.active,
+			devices: [...mem.devices.keys()],
+			pending: [...mem.pendingDevices.keys()],
+			hasEverHadDevice: mem.hasEverHadDevice,
+			addedByDeviceId: mem.addedByDeviceId ?? null,
+		})),
+		deviceKeys: [...m.deviceKeys.keys()].sort(),
+		deviceOwners: [...m.deviceOwners.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)),
+		applied: [...m.appliedHashes].sort(),
+	});
+	assert.deepEqual(summary(replay(v.entries, v.vaultId)), v.membership);
+	assert.deepEqual(summary(replay([...v.entries].reverse(), v.vaultId)), v.membershipShuffled);
+	for (let i = 0; i < 10; i++)
+		assert.deepEqual(summary(replay(shuffled(v.entries), v.vaultId)), v.membership);
 });
