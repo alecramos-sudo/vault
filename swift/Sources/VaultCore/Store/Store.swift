@@ -53,6 +53,10 @@ public final class Store: @unchecked Sendable {
 	public let path: String
 	private var db: OpaquePointer?
 	private let lock = NSRecursiveLock()
+	// Identity of the opened database file, for `withKeyWrapLock` (nil in memory).
+	public private(set) var keyWrapLockTarget: KeyWrapLockTarget?
+
+	var isFileBacked: Bool { !path.isEmpty && path != ":memory:" }
 
 	private static func rejectURIPath(_ path: String) throws {
 		if path.lowercased().hasPrefix("file:") {
@@ -81,6 +85,7 @@ public final class Store: @unchecked Sendable {
 		}
 		try exec("PRAGMA journal_mode = WAL;")
 		try exec(schema)
+		if isFileBacked { keyWrapLockTarget = KeyWrapLockTarget.capture(databasePath: path) }
 	}
 
 	deinit { close() }

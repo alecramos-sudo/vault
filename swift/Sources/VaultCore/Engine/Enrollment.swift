@@ -294,6 +294,16 @@ extension VaultEngine {
 		try store.setMeta("keystoreKeyMode", w.keyMode)
 	}
 
+	struct KeystoreBinding: Equatable {
+		var provider: String?
+		var id: String?
+	}
+
+	// Which keystore item (if any) the at-rest private keys are wrapped under.
+	static func keystoreBinding(_ store: Store) throws -> KeystoreBinding {
+		KeystoreBinding(provider: try store.meta("keystoreProvider"), id: try store.meta("keystoreId"))
+	}
+
 	// MARK: - cross-user sharing
 
 	// `invite` on the joining person's device: fresh user identity + first device.
@@ -553,17 +563,31 @@ extension VaultEngine {
 
 		return try await store.withKeyWrapLock {
 			guard try isInitialized(store) else { throw VaultError.notInitialized }
-			let oldProvider = try store.meta("keystoreProvider"), oldId = try store.meta("keystoreId")
+			let binding = try keystoreBinding(store)
+			let oldProvider = binding.provider, oldId = binding.id
+			let sealedBefore = try requireMeta(store, "encPrivKeys")
 			let current = try await openWrapKey(store, derived.accountKey, keystore: keystore)
 			let priv: PrivKeys
-			do { priv = try current.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) } }
+			do { priv = try current.withData { try openPriv(sealedBefore, key: $0) } }
 			catch let err as VaultError { throw err }
 			catch { throw VaultError.incorrectPassphrase }
 			let (wrap, meta) = enable ? try await createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
-			let resealed = try wrap.withData { try sealPriv(priv, under: $0) }
-			try store.transaction(immediate: true) {
-				try persistWrapMeta(store, meta)
-				try store.setMeta("encPrivKeys", resealed)
+			do {
+				let resealed = try wrap.withData { try sealPriv(priv, under: $0) }
+				try store.transaction(immediate: true) {
+					// Compare-and-swap: the keys were read before the awaits above. If a writer the
+					// lock could not see (a pq-upgrade through another path to this file) changed
+					// them since, writing this snapshot back would drop its update.
+					guard try store.meta("encPrivKeys") == sealedBefore, try keystoreBinding(store) == binding else {
+						throw VaultError.concurrentUpdate("the device's private keys")
+					}
+					try persistWrapMeta(store, meta)
+					try store.setMeta("encPrivKeys", resealed)
+				}
+			} catch {
+				// Nothing references the key just created: remove it rather than leak it.
+				if enable, !meta.id.isEmpty, meta.id != oldId, let ks = keystore { try? await ks.delete(id: meta.id) }
+				throw error
 			}
 			if let op = oldProvider, !op.isEmpty, let oid = oldId, let ks = keystore, ks.name == op, oid != meta.id { try await ks.delete(id: oid) }
 			let now = try store.meta("keystoreProvider") ?? ""

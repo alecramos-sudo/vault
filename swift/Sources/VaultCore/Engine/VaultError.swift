@@ -15,6 +15,7 @@ public enum VaultError: Error, Sendable, Equatable, CustomStringConvertible {
 	case keystoreDenied(provider: String, id: String)
 	case noCurrentKey
 	case invalidArgument(String)
+	case concurrentUpdate(String)
 
 	public var description: String {
 		switch self {
@@ -34,6 +35,7 @@ public enum VaultError: Error, Sendable, Equatable, CustomStringConvertible {
 				"cannot unlock: the \"\(provider)\" keystore did not return this device's unlock key (item \(id)). Either access was denied/cancelled (retry), or the key was lost — if so, re-enroll this device, or restore it from a device that can still unlock."
 		case .noCurrentKey: return "no key for the current epoch (locked out?)"
 		case .invalidArgument(let m): return m
+		case .concurrentUpdate(let what): return "\(what) changed while this command ran; nothing was written, run it again"
 		}
 	}
 }

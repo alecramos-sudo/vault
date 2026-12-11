@@ -33,17 +33,54 @@ private final class MemKeyStore: PlatformKeyStore, @unchecked Sendable {
 	private var storage: [String: Data] = [:]
 	var getDelayNs: UInt64 = 0
 	var putDelayNs: UInt64 = 0
+	// Run once, mid-call, to stand in for a writer the key-wrap lock cannot see.
+	var onPut: (@Sendable () async throws -> Void)?
+	var onGet: (@Sendable () async throws -> Void)?
 	var items: [String: Data] { lock.withLock { storage } }
 	func available() async -> Bool { true }
 	func put(id: String, secret: Data) async throws {
 		if putDelayNs > 0 { try await Task.sleep(nanoseconds: putDelayNs) }
 		lock.withLock { storage[id] = secret }
+		if let hook = lock.withLock({ () -> (@Sendable () async throws -> Void)? in defer { onPut = nil }; return onPut }) {
+			try await hook()
+		}
 	}
 	func get(id: String) async throws -> Data? {
 		if getDelayNs > 0 { try await Task.sleep(nanoseconds: getDelayNs) }
+		if let hook = lock.withLock({ () -> (@Sendable () async throws -> Void)? in defer { onGet = nil }; return onGet }) {
+			try await hook()
+		}
 		return lock.withLock { storage[id] }
 	}
 	func delete(id: String) async throws { lock.withLock { storage[id] = nil } }
+}
+
+private actor Gate {
+	private var isOpen = false
+	private var waiters: [CheckedContinuation<Void, Never>] = []
+	func open() {
+		isOpen = true
+		for w in waiters { w.resume() }
+		waiters = []
+	}
+	func wait() async {
+		if isOpen { return }
+		await withCheckedContinuation { waiters.append($0) }
+	}
+}
+
+private final class Flag: @unchecked Sendable {
+	private let lock = NSLock()
+	private var _done = false
+	var done: Bool { lock.withLock { _done } }
+	func mark() { lock.withLock { _done = true } }
+}
+
+private final class PubBox: @unchecked Sendable {
+	private let lock = NSLock()
+	private var _value: String?
+	var value: String? { lock.withLock { _value } }
+	func set(_ v: String) { lock.withLock { _value = v } }
 }
 
 // Build a legacy v1-style initialized store (no devicePq in encPrivKeys, no devicePqPub,
@@ -826,7 +863,8 @@ private func makeLegacyV1Store(
 				let realLock = try #require(realStore.keyWrapLockPath)
 				let aliasLock = try #require(aliasStore.keyWrapLockPath)
 				#expect(realLock == aliasLock)
-				#expect(realLock.hasSuffix("/vault-\(disableKeystore).db.keylock"))
+				#expect(realStore.keyWrapLockTarget?.identity == aliasStore.keyWrapLockTarget?.identity)
+				#expect((realLock as NSString).lastPathComponent.hasPrefix(".vault-keylock-"))
 
 				async let up = VaultEngine.pqUpgrade(store: aliasStore, password: pw, keystore: ks)
 				async let rw = VaultEngine.setKeystore(store: realStore, password: pw, enable: !disableKeystore, keystore: ks)
@@ -840,14 +878,131 @@ private func makeLegacyV1Store(
 				#expect(m.members[leg.userId]?.devices[leg.deviceId]?.pqPub == upRes.devicePqPub)
 			}
 
-			// Unlinked / non-existent DB path still falls back cleanly to a deterministic lock path.
+			// The identity is captured at open, so a database unlinked afterwards keeps its lock.
 			let goneDb = dir + "/gone.db"
 			let goneStore = try Store(path: goneDb)
+			let goneBefore = try #require(goneStore.keyWrapLockPath)
 			try FileManager.default.removeItem(atPath: goneDb)
-			let goneLock = try #require(goneStore.keyWrapLockPath)
-			#expect(goneLock.hasSuffix("/gone.db.keylock"))
+			#expect(goneStore.keyWrapLockPath == goneBefore)
+			_ = try await goneStore.withKeyWrapLock { true }
 			goneStore.close()
 		#endif
+	}
+
+	@Test func hardLinkedDatabasePathsContendForOneKeyWrapLock() async throws {
+		let dir = NSTemporaryDirectory() + "vault-keylock-hardlink-\(UUID().uuidString)"
+		try FileManager.default.createDirectory(atPath: dir + "/other", withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(atPath: dir) }
+		let original = dir + "/vault.db"
+		let sameDirLink = dir + "/alias.db"
+		let otherDirLink = dir + "/other/vault.db"
+		let leg = try await makeLegacyV1Store(path: original)
+		leg.store.close()
+		try FileManager.default.linkItem(atPath: original, toPath: sameDirLink)
+		try FileManager.default.linkItem(atPath: original, toPath: otherDirLink)
+
+		let a = try Store(path: original), b = try Store(path: sameDirLink), c = try Store(path: otherDirLink)
+		defer { a.close(); b.close(); c.close() }
+		let id = try #require(a.keyWrapLockTarget?.identity)
+		#expect(b.keyWrapLockTarget?.identity == id)
+		#expect(c.keyWrapLockTarget?.identity == id)
+		// Same directory: one sidecar, so separate processes serialize too.
+		#expect(a.keyWrapLockPath == b.keyWrapLockPath)
+
+		// Each alias must wait while another holds the lock.
+		for (holder, waiter) in [(a, b), (a, c), (c, b)] {
+			let gate = Gate(), entered = Gate()
+			let flag = Flag()
+			let held = Task {
+				try await holder.withKeyWrapLock {
+					await entered.open()
+					await gate.wait()
+				}
+			}
+			await entered.wait()
+			let contender = Task { try await waiter.withKeyWrapLock { flag.mark() } }
+			try await Task.sleep(nanoseconds: 80_000_000)
+			#expect(!flag.done, "a second path to the same file must not enter while the lock is held")
+			await gate.open()
+			try await held.value
+			try await contender.value
+			#expect(flag.done)
+		}
+
+		#if !os(Windows)
+			// Another process holding the sidecar blocks a handle opened through the hard link.
+			let fd = open(try #require(a.keyWrapLockPath), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+			#expect(fd >= 0)
+			#expect(flock(fd, LOCK_EX) == 0)
+			let flag = Flag()
+			let task = Task { try await b.withKeyWrapLock { flag.mark() } }
+			try await Task.sleep(nanoseconds: 80_000_000)
+			#expect(!flag.done, "the hard-linked handle must wait for the external lock holder")
+			_ = flock(fd, LOCK_UN)
+			close(fd)
+			try await task.value
+			#expect(flag.done)
+		#endif
+	}
+
+	// A pq-upgrade lands between setKeystore's read and its commit, by a writer the lock
+	// cannot see (another process through a hard link in another directory). setKeystore
+	// must refuse rather than write back a snapshot without the new X-Wing key.
+	@Test func setKeystoreRefusesToOverwriteAConcurrentPqUpgrade() async throws {
+		let ks = MemKeyStore()
+		let leg = try await makeLegacyV1Store(path: ":memory:")
+		let target = leg.store
+		let derived = try PasswordKDF.deriveKeys(password: pw, params: fastKdf)
+		let pqPub = PubBox()
+		ks.onPut = {
+			let priv = try derived.accountKey.withData { try VaultEngine.openPriv(try target.meta("encPrivKeys")!, key: $0) }
+			var pq = try VaultCrypto.generateXWing()
+			defer { pq.wipe() }
+			let upgraded = PrivKeys(
+				userSign: priv.userSign, userEnc: priv.userEnc, deviceSign: priv.deviceSign, deviceEnc: priv.deviceEnc,
+				devicePq: SecureBytes(pq.privateKey))
+			let sealed = try derived.accountKey.withData { try VaultEngine.sealPriv(upgraded, under: $0) }
+			try target.setMeta("encPrivKeys", sealed)
+			try target.setMeta("devicePqPub", pq.publicKey.base64)
+			pqPub.set(pq.publicKey.base64)
+		}
+		await #expect(throws: VaultError.concurrentUpdate("the device's private keys")) {
+			try await VaultEngine.setKeystore(store: target, password: pw, enable: true, keystore: ks)
+		}
+		#expect(ks.items.isEmpty, "the keystore item created for the refused re-wrap is removed")
+		#expect(try target.meta("keystoreProvider") ?? "" == "")
+		let unlocked = try await VaultEngine.unlock(store: target, password: pw)
+		#expect(await unlocked.publicKeys.devicePq?.base64 == pqPub.value)
+
+		// Retried after the race, it re-wraps the upgraded keys and keeps the X-Wing key.
+		#expect(try await VaultEngine.setKeystore(store: target, password: pw, enable: true, keystore: ks) == ks.name)
+		let reKs = try await VaultEngine.unlock(store: target, password: pw, keystore: ks)
+		#expect(await reKs.publicKeys.devicePq?.base64 == pqPub.value)
+	}
+
+	// The reverse: a keystore re-wrap lands while pq-upgrade holds a wrap key opened under
+	// the old binding. pq-upgrade reports the race instead of "incorrect passphrase".
+	@Test func pqUpgradeReportsAConcurrentKeystoreRewrap() async throws {
+		let ks = MemKeyStore()
+		let leg = try await makeLegacyV1Store(path: ":memory:", keystore: ks)
+		let target = leg.store
+		let derived = try PasswordKDF.deriveKeys(password: pw, params: fastKdf)
+		let oldWrap = try await VaultEngine.openWrapKey(target, derived.accountKey, keystore: ks)
+		ks.onGet = {
+			let priv = try oldWrap.withData { try VaultEngine.openPriv(try target.meta("encPrivKeys")!, key: $0) }
+			let sealed = try derived.accountKey.withData { try VaultEngine.sealPriv(priv, under: $0) }
+			try target.transaction(immediate: true) {
+				try VaultEngine.persistWrapMeta(target, WrapMeta())
+				try target.setMeta("encPrivKeys", sealed)
+			}
+		}
+		await #expect(throws: VaultError.concurrentUpdate("the keystore binding")) {
+			try await VaultEngine.pqUpgrade(store: target, password: pw, keystore: ks)
+		}
+		#expect(try target.meta("devicePqPub") == nil)
+		let up = try await VaultEngine.pqUpgrade(store: target, password: pw)
+		let unlocked = try await VaultEngine.unlock(store: target, password: pw)
+		#expect(await unlocked.publicKeys.devicePq?.base64 == up.devicePqPub)
 	}
 
 	@Test func v2EpochAndSelfGrantRecoveryRoundTripAndContextRejection() async throws {
