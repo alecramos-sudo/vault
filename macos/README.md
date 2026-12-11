@@ -5,7 +5,10 @@ macos/
   vault.xcodeproj   Vault.app — a SwiftUI shell over the linked Swift engine
                     (local package ../swift, product VaultCommands)
     vault/            its sources (auto-included; PBXFileSystemSynchronizedRootGroup)
-  build.sh          build + code-sign Vault.app
+  VaultMacSupport/  Sparkle updater + feedback form (FeedbackKit only in release builds)
+  build.sh          build + code-sign Vault.app (CI)
+  release.sh        Developer ID release: notarized zip + DMG
+  appcast.sh        signed Sparkle appcast for an uploaded release
 ```
 
 The Windows counterpart, the C# Windows Hello KeyCredential signer, lives in
@@ -44,20 +47,20 @@ CODESIGN_ID="Developer ID Application: You (TEAMID)" ./build.sh
 
 `build.sh` builds the app (via `xcodebuild`, which links `../swift`) and code-signs it with
 the hardened runtime and the camera entitlement. With no `CODESIGN_ID` it ad-hoc signs (runs
-locally, cannot be notarized). arm64 only.
+locally, cannot be notarized). arm64 only; it is what CI runs.
 
-## Notarization (for distribution)
+## Releases
+
+Releases are Universal, Developer ID signed and notarized, and update themselves with
+Sparkle from `https://alecramos-sudo.github.io/vault-releases/appcast.xml`.
 
 ```sh
-# one-time credential setup
-xcrun notarytool store-credentials VAULT_NOTARY \
-  --apple-id you@example.com --team-id TEAMID --password <app-specific-password>
-
-# per release
-ditto -c -k --keepParent vault.app vault.zip
-xcrun notarytool submit vault.zip --keychain-profile VAULT_NOTARY --wait
-xcrun stapler staple vault.app
+VAULT_TEAM_ID=TEAMID VAULT_NOTARY_PROFILE=<notarytool profile> ./release.sh
+./appcast.sh build/dist/<version>-<build> <vault-releases checkout>   # after uploading
 ```
+
+`release.sh` builds the notarized Sparkle zip, a notarized DMG and SHA256SUMS; it publishes
+nothing. See `AGENTS.md` for the full steps and the identity that must not change.
 
 ## Scope & threat model
 

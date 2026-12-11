@@ -39,6 +39,7 @@ struct VaultMainView: View {
 						Button("Relay settings…") { sheet = .relay }
 						Divider()
 						Button("Switch vault / lock") { state.lock() }
+						AppMenuItems()
 					} label: {
 						Image(systemName: "ellipsis.circle")
 					}

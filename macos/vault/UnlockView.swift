@@ -64,6 +64,7 @@ struct UnlockView: View {
 				Button("Join a shared vault…") { sheet = .join }
 				Divider()
 				Button("Relay settings…") { sheet = .relay }
+				AppMenuItems()
 			}
 			.frame(maxWidth: 220)
 		}
