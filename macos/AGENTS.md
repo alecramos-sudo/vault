@@ -15,13 +15,13 @@ These notes cover building, releasing and the identity that must not change.
 
 ## Identity (fixed since build 1; never change)
 
-| What | Value |
-|---|---|
-| Bundle ID | `media.peakperspective.vault` |
-| Sparkle feed | `https://alecramos-sudo.github.io/vault-releases/appcast.xml` |
+| What              | Value                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bundle ID         | `media.peakperspective.vault`                                                                                                                            |
+| Sparkle feed      | `https://alecramos-sudo.github.io/vault-releases/appcast.xml`                                                                                            |
 | Sparkle EdDSA key | Keychain account `vault-sparkle`; backup `~/Library/Application Support/VaultReleaseAuth/vault-sparkle.key` (mode 600); public key in `vault/Info.plist` |
-| Keychain services | `dev.vault.relay` (relay credentials, app), `dev.vault.unlock-key` (engine, shared with the CLI) |
-| Feedback app id | `alecramos-sudo/vault` (the repo carries the `feedback-kit` topic) |
+| Keychain services | `dev.vault.relay` (relay credentials, app), `dev.vault.unlock-key` (engine, shared with the CLI)                                                         |
+| Feedback app id   | `alecramos-sudo/vault` (the repo carries the `feedback-kit` topic)                                                                                       |
 
 Installed copies accept updates signed by the original key only. Never rotate it;
 `./sparkle-key.sh` checks it and refuses to create a second one.
