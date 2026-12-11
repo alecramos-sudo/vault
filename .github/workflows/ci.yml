@@ -102,6 +102,19 @@ jobs:
         working-directory: macos
       - run: codesign --verify --deep --strict --verbose=2 macos/vault.app
 
+  native-ios:
+    name: native app (ios-simulator)
+    needs: test
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: sudo xcode-select -s /Applications/Xcode_26.6.app && swift --version
+      - working-directory: ios
+        run: xcodebuild build-for-testing -project vault.xcodeproj -scheme vault -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+
   # Swift local stack (vault.spec.md §15.16): build + unit/vector tests on every
   # client OS. Vectors in protocol/vectors are frozen fixtures.
   swift:
