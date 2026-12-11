@@ -1,6 +1,6 @@
 # Password AutoFill on iPhone: design
 
-Status: proposal, revised after council round 2. Nothing here is built.
+Status: proposal, final revision after three council rounds (see the end). Nothing here is built.
 
 ## Goal
 
@@ -79,9 +79,12 @@ lower-cased, IDNA-normalized. Anything else yields no service identifier.
 
 **Edits by item id.** The iPhone editor gains a "Website" row that writes `url`. Because titles
 are not unique and the engine's `get`, `edit` and `rm` resolve the first title match
-(`VaultEngine.swift:401`, `:421`, `:428`), the app moves to item-id selection: `get`, `edit`
-and `rm` gain `--id <itemId>` in the command layer, backed by an id lookup over the same
-materialized state. Same ops, same storage; only the selector changes.
+(`VaultEngine.swift:401`, `:421`, `:428`), the app moves to item-id selection. That needs
+public id-based methods on `VaultEngine` (`item(id:)`, `editItem(id:…)`, `removeItem(id:)`)
+that pass the id straight to the existing item ops, plus `--id` on `get`, `edit` and `rm`.
+The open PR "Add item ID selector and TOTP expiry time to the CLI" (`847ce00`) adds exactly
+these; this work builds on it after it merges rather than duplicating it. Same ops, same
+storage; only the selector changes.
 
 ### What is stored
 
@@ -93,13 +96,17 @@ protection) and renamed into place:
 header:          format version, vault id, generation, key id, built-at,
                  last verified sync, expires-at
 header tag:      HMAC-SHA256 over the header, key = HKDF(index key, "autofill/header/v1")
-per entry:       item id, and — only for suggested entries — hostname and username
-                 display box:  AES-256-GCM(title, username), AD = header digest ‖ item id ‖ "display"
-                 secret box:   AES-256-GCM(password, totp value), AD = header digest ‖ item id ‖ "secret"
+per entry:       item id, suggested flag, and — only for suggested entries — hostname and username
+                 display box:  AES-256-GCM(title, username, hasTOTP)
+                 secret box:   AES-256-GCM(password, totp value)
+box key:         HKDF(index key, "autofill/entry/v1")
+box AD:          length-prefixed (header digest, item id, box label "display"|"secret",
+                 suggested flag, hostname, username)
 ```
 
-The extension verifies the header tag before trusting any header field, then the boxes'
-additional data binds each box to that header and item. The picker opens only display boxes;
+The extension verifies the header tag before trusting any header field. Each box's additional
+data binds it to that header, its item, its role, and the entry's cleartext suggested flag,
+hostname and username, so rewriting any cleartext field makes both boxes fail to open. The picker opens only display boxes;
 a fill opens the one secret box it fills. Usernames of unsuggested items exist only inside
 display boxes; the cleartext fields of suggested entries are exactly what iOS's identity
 store already holds. The index is capped (entry count and file size) and the reader checks the
@@ -130,14 +137,20 @@ A phone learns it was removed only from a **successful** sync: a refused or fail
 before anything is imported (`RelaySync.swift:156`, before `importAuth` at `:194`), and unlock
 reads only the local log. So:
 
-- For a vault with a relay, `last verified sync` is the time of the last successful sync,
-  and `expires-at` is 14 days after it. Unlocks and failed syncs **do not** extend it. With
-  AutoFill on, the app attempts a sync at every unlock of the AutoFill vault.
+- `expires-at` is 14 days after the last **successful** sync. Unlocks and failed syncs do
+  not extend it. With AutoFill on, the app attempts a sync at every unlock of the AutoFill
+  vault, and the unlock publish is folded into the post-sync publish (one export, not two).
 - When AutoFill is first turned on and no sync has succeeded yet, `expires-at` is 14 days
   after turning it on, not renewed.
-- For a vault with no relay (no other device can remove this one), each unlock extends it.
-- When a successful sync imports this device's removal, `deviceActive` is false and the app
-  invalidates at once.
+- The one exception: when the locally verified membership shows this phone as the vault's
+  **only** active device, nobody can remove it, so each unlock may extend the deadline. A
+  missing relay setting is not used as a proxy: a phone can be a second device with no relay.
+- The export runs after **every** sync attempt, including failed ones, because a sync can
+  import auth entries before a later step throws (`RelaySync.swift:195` onward). Any locally
+  verified removal (`deviceActive` false) invalidates at once.
+- The app keeps `last successful sync` and `turned on at` per vault in its own container
+  (not the App Group, which the extension can read, and not the index file, which invalidation
+  deletes).
 - Expiry uses the wall clock, which whoever holds the unlocked phone can move: it is a
   best-effort bound, not a guarantee.
 
@@ -150,16 +163,17 @@ Publish triggers: unlock of the AutoFill vault, add, edit, delete, every sync at
 refresh content; only a successful one refreshes `last verified sync`), and the
 `requestToTurnOnCredentialProviderExtension` callback confirming AutoFill was turned on.
 
-1. Run `autofill-export`. If `deviceActive` is false, run **invalidate** instead and stop.
-2. If the new set **withdraws** anything the current index holds (an item deleted, its
-   hostname or username changed, it became conflicted, or it lost its password or TOTP
-   value), run **invalidate** first. Until the new generation lands, nothing fills.
+1. **Delete every index key first.** The old index stops filling before anything else
+   happens. This replaces trying to detect withdrawals, which the app cannot do without
+   opening sealed boxes. AutoFill is unavailable for the seconds a publish takes.
+2. Run `autofill-export`. If it fails, stop: the index stays unreadable until the next
+   successful publish. If `deviceActive` is false, finish **invalidate** and stop.
 3. Draw a key and key id; add the keychain item.
 4. Write the staged file; rename it over `autofill.index`.
 5. Replace every identity in one call, passwords and one-time codes together
    (`replaceCredentialIdentities(_:)` with `[ASCredentialIdentity]`, iOS 17+; the
    password-only variant would drop the one-time-code identities).
-6. Delete older key ids.
+6. Delete every key id except the current one (this also cleans up an orphan left by a crash).
 
 Invalidate (opt-out in the app, AutoFill turned off in iOS Settings, AutoFill vault changed,
 device removed, expiry reached, or a withdrawing publish):
@@ -168,17 +182,19 @@ device removed, expiry reached, or a withdrawing publish):
 2. Delete the file.
 3. Remove all identities.
 
-A crash between steps fails closed: a file with no key is unreadable, a withdrawn credential
-was made unreadable before anything else changed, and a stale identity is rejected at fill time
-(below). The app checks `ASCredentialIdentityStore.getState` at each unlock: if the provider
+Every local `add`, `edit` and `rm` of the AutoFill vault deletes the index keys **before** the
+command runs, so a withdrawal never lands while the old index still opens, even if the app is
+killed before the export. A crash at any later step fails closed: with no key, nothing opens; a
+stale identity is rejected at fill time (below). The app checks `ASCredentialIdentityStore.getState` at each unlock: if the provider
 was turned off in iOS Settings (which clears the store), it invalidates; if turned back on, it
 republishes.
 
 ### Suggestions in the password bar
 
 - Passwords: one `ASPasswordCredentialIdentity` per suggested item (hostname, username,
-  record identifier = item id). Two items with the same hostname and username both appear;
-  `rank` puts the most recently changed first.
+  record identifier = item id), with `rank` putting the most recently changed first. Whether
+  QuickType shows both of two items with the same hostname and username is unverified; the
+  manual picker always lists both.
 - One-time codes: one `ASOneTimeCodeCredentialIdentity` per suggested item with a TOTP value
   (hostname, record identifier = item id), labelled with the item's username, or "One-time
   code" when it has none. Never the title.
@@ -201,10 +217,14 @@ passwords or seeds**. The README says so.
   A missing or changed entry cancels with `credentialIdentityNotFound`.
 
 - `prepareCredentialList(for:)` and `prepareOneTimeCodeCredentialList(for:)` (the manual
-  picker): Face ID first, then list matching entries by opening display boxes only. On
-  selection, re-check that the key id still exists in the keychain (an attribute-only query,
-  no second prompt) before opening that entry's secret box, so a picker left open across an
-  invalidation cannot fill.
+  picker): Face ID first, then the same header checks as the QuickType path (tag, vault
+  id, expiry), then list matching entries by opening display boxes only; the one-time-code
+  picker uses the sealed `hasTOTP` flag to list eligible items. On selection, re-read the
+  header and re-check its generation and expiry, and check that the key id still exists in
+  the keychain using `kSecUseAuthenticationContext` with an `LAContext` whose
+  `interactionNotAllowed` is true (no second prompt), before opening that entry's secret box.
+  A picker left open across an invalidation or past the deadline therefore cannot fill. A
+  small window between this check and the fill remains.
 - Unreadable states: phone locked (file or key unavailable), biometrics changed (the key is
   gone), index expired, or vault id mismatch. Each shows a specific message ("Unlock your
   iPhone", "Open Vault to turn AutoFill back on") and cancels; never an empty list.
@@ -215,9 +235,11 @@ passwords or seeds**. The README says so.
 into a `VaultTOTP` target with its own library product: the RFC 6238/4226 code, base32 and
 `otpauth://` parsing move unchanged; the one line that takes the default clock from
 `HLCCodec` (`TOTP.swift:95`) takes it from `Date` in milliseconds instead (the same value
-`HLCCodec.nowMillis()` returns). VaultCore depends on `VaultTOTP`; `Commands.swift` and
-`CryptoTests.swift` import it; the vectors stay in `crypto.json`, unchanged and green. The
-extension links only `VaultTOTP`.
+`HLCCodec.nowMillis()` returns). VaultCore depends on `VaultTOTP`; `VaultCommands` and the
+test target gain it as a direct dependency in `Package.swift`; `Commands.swift`,
+`CryptoTests.swift` and the app's `ItemDetailView.swift` import it; the vectors stay in
+`crypto.json`, unchanged and green. The extension links only `VaultTOTP`. If the item-id PR
+lands first, the move takes its `TOTP.swift` changes along.
 
 Plaintext lifetime: decrypted `Data` buffers are scrubbed, but Swift `String` and
 `ASPasswordCredential` values cannot be reliably wiped (spec §15.7), so this is best effort,
@@ -225,12 +247,12 @@ limited by opening one secret box per fill.
 
 ### Threat model change
 
-| Asset                                                   | Today (app only)                                                                      | With AutoFill on                                                                                                                     |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Passwords and TOTP seeds of indexed items, on the phone | Need the device passphrase **and** (if enabled) the Secure Enclave with user presence | Also readable by anyone who passes **Face ID on this phone**, until 14 days after the last successful sync (best effort, wall clock) |
-| Item titles, and usernames of unsuggested items         | Inside the encrypted replica                                                          | Also inside sealed display boxes                                                                                                     |
-| Hostnames and usernames of suggested items              | Inside the encrypted replica                                                          | Also in iOS's credential identity store and in the index's cleartext entry fields                                                    |
-| A removed device                                        | Locked out of new data after rotation                                                 | Invalidated at its first successful sync after the removal; otherwise unusable after expiry                                          |
+| Asset                                                   | Today (app only)                                                                      | With AutoFill on                                                                                                                                                                      |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Passwords and TOTP seeds of indexed items, on the phone | Need the device passphrase **and** (if enabled) the Secure Enclave with user presence | Also readable by anyone who passes **Face ID on this phone**, until 14 days after the last successful sync (best effort, wall clock)                                                  |
+| Item titles, and usernames of unsuggested items         | Inside the encrypted replica                                                          | Also inside sealed display boxes                                                                                                                                                      |
+| Hostnames and usernames of suggested items              | Inside the encrypted replica                                                          | Also in iOS's credential identity store and in the index's cleartext entry fields                                                                                                     |
+| A removed device                                        | Locked out of new data after rotation                                                 | Invalidated as soon as its local log holds the removal (any sync attempt that imported it); otherwise unusable after expiry. A phone that is the vault's only device renews on unlock |
 
 This is the trade every iOS AutoFill password manager makes, which is why AutoFill is opt-in.
 A passcode alone never opens the index.
@@ -244,9 +266,9 @@ A passcode alone never opens the index.
   (extension) in a small shared folder, Settings → AutoFill (switch, vault choice, counts)
   calling `ASSettingsHelper.requestToTurnOnCredentialProviderExtension`, a Website row in
   the editor, and item-id selection for detail, edit and delete.
-- `swift/`: the `autofill-export` command, `--id` selectors for `get`, `edit` and `rm`,
-  and the `VaultTOTP` target split. No change to storage, the auth log, crypto primitives,
-  sync or test vectors.
+- `swift/`: the `autofill-export` command; id-based `VaultEngine` methods and `--id`
+  selectors (from the open item-id PR); and the `VaultTOTP` target split. No change to
+  storage, the auth log, crypto primitives, sync or test vectors.
 - Apple setup: the App Group through the `asc` web session; the AutoFill capability and the
   extension ID through automatic signing (already registered by build 2).
 
@@ -263,3 +285,17 @@ instead of the third-party figure; the design holds either way.
 Option C, without the extension: after one passphrase unlock, the app can keep the passphrase
 in its own keychain group behind `.biometryCurrentSet`, so the lock screen asks for Face ID
 first, with the passphrase as the fallback. It is independent of AutoFill.
+
+## Council review
+
+Three read-only rounds, three seats each.
+
+| Seat                     | Round 1  | Round 2    | Round 3    |
+| ------------------------ | -------- | ---------- | ---------- |
+| Muse (muse-wonder-1.0)   | 6/10 FIX | 8/10 FIX   | 8/10 FIX   |
+| Astra (gpt-6.2-astra)    | 6/10 FIX | 8/10 FIX   | 8/10 FIX   |
+| Fable (claude-fable-5-2) | 6/10 FIX | 7.5/10 FIX | 8.5/10 FIX |
+
+Round 3's findings are folded into this revision without a fourth round. Still to prove on a
+device: the extension's memory cap, that the attribute-only key check never prompts, and how
+QuickType shows two items with the same hostname and username.
