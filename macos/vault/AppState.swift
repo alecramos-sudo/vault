@@ -24,6 +24,8 @@ final class AppState: ObservableObject {
 	@Published var syncStatus: String = "not synced"
 	@Published var vaults: [String] = []
 	@Published var selectedVault: String?  // nil → the CLI default ("personal")
+	@Published var pqStatus: PQStatusResponse?
+	@Published var pqStatusError: String?
 
 	let relay: RelaySettings
 	private let cli: VaultCLI
@@ -69,6 +71,7 @@ final class AppState: ObservableObject {
 			passphrase = candidate
 			items = list.items
 			phase = .unlocked
+			await loadPQStatus()
 		} catch {
 			passphrase = ""
 			phase = .locked
@@ -79,6 +82,8 @@ final class AppState: ObservableObject {
 	func lock() {
 		passphrase = ""
 		items = []
+		pqStatus = nil
+		pqStatusError = nil
 		phase = .locked
 	}
 
@@ -88,6 +93,7 @@ final class AppState: ObservableObject {
 		phase = .unlocked
 		await loadVaults()
 		await refresh()
+		await loadPQStatus()
 	}
 
 	// Flip to the unlocked workspace after an enrollment/join whose SAS the user has
@@ -98,6 +104,7 @@ final class AppState: ObservableObject {
 		phase = .unlocked
 		await loadVaults()
 		await refresh()
+		await loadPQStatus()
 	}
 
 	// ---- vault lifecycle ----
@@ -223,6 +230,40 @@ final class AppState: ObservableObject {
 			report(error)
 			return nil
 		}
+	}
+
+	// Post-quantum status is read-only and local: no passphrase, and no `--relay`, so it never waits on the
+	// network. Kept apart from errorMessage so a status hiccup doesn't fill the sync bar.
+	func loadPQStatus() async {
+		do {
+			pqStatus = try await cli.run(["pq-status"], as: PQStatusResponse.self)
+			pqStatusError = nil
+		} catch {
+			pqStatus = nil
+			pqStatusError = (error as? CLIError)?.message ?? error.localizedDescription
+		}
+	}
+
+	// Publish a post-quantum key for this device. No `--relay` flag: with one, a relay
+	// failure would throw after the key was already saved. The engine syncs on its own
+	// when the vault has a saved relay; otherwise the app's relay settings are used.
+	func upgradePQKey() async throws -> PQUpgradeOutcome {
+		let r: PQUpgradeResponse
+		do {
+			r = try await cli.run(
+				["pq-upgrade"], passphrases: passphrases(), extraEnv: relay.credentialEnv, as: PQUpgradeResponse.self)
+		} catch {
+			await loadPQStatus()
+			throw error
+		}
+		var outcome = PQUpgradeOutcome(response: r, relaySynced: r.synced, relayError: r.syncError)
+		if !r.alreadyUpgraded && !r.synced && r.syncError == nil && relay.isConfigured {
+			errorMessage = nil
+			await sync()
+			outcome = PQUpgradeOutcome(response: r, relaySynced: errorMessage == nil, relayError: errorMessage)
+		}
+		await loadPQStatus()
+		return outcome
 	}
 
 	// ---- device enrollment ----
