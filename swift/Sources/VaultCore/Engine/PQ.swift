@@ -144,12 +144,18 @@ extension VaultEngine {
 
 		return try await store.withKeyWrapLock {
 			guard try isInitialized(store) else { throw VaultError.notInitialized }
+			let binding = try keystoreBinding(store)
 			let wrap = try await openWrapKey(store, derived.accountKey, keystore: keystore)
 
 			// Keep all decision reads (encPrivKeys, devicePqPub, authLog heads) and writes
 			// inside one immediate transaction under the cross-process key-wrap lock so
 			// concurrent pq-upgrade or keystore re-wrap runs cannot race on stale snapshots.
 			return try store.transaction(immediate: true) {
+				// The wrap key was opened outside this transaction. A re-wrap the lock could
+				// not see (another path to this file) must not be read as a wrong passphrase.
+				guard try keystoreBinding(store) == binding else {
+					throw VaultError.concurrentUpdate("the keystore binding")
+				}
 				let priv: PrivKeys
 				do {
 					priv = try wrap.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) }
@@ -196,13 +202,13 @@ extension VaultEngine {
 
 				// Generate a fresh X-Wing keypair, re-wrap encPrivKeys under the existing wrap key,
 				// and append set-device-pq in one atomic transaction.
-				let pq = try VaultCrypto.generateXWing()
-				var pqPriv = pq.privateKey
-				defer { SecureBytes.wipe(&pqPriv) }
+				// Wipe the pair itself (seed and private key) on every exit, including throws.
+				var pq = try VaultCrypto.generateXWing()
+				defer { pq.wipe() }
 				let updatedPriv = PrivKeys(
 					userSign: priv.userSign, userEnc: priv.userEnc,
 					deviceSign: priv.deviceSign, deviceEnc: priv.deviceEnc,
-					devicePq: SecureBytes(pqPriv))
+					devicePq: SecureBytes(pq.privateKey))
 				let resealed = try wrap.withData { try sealPriv(updatedPriv, under: $0) }
 				let pqPubB64 = pq.publicKey.base64
 				let entry = try signedEntry(

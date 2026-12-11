@@ -18,8 +18,21 @@ public struct KeyPairRaw: Sendable {
 
 public struct XWingKeyPair: Sendable, Equatable {
 	public let publicKey: Data  // raw 1216 bytes (ek_MLKEM768 || pk_X25519)
-	public let privateKey: Data  // 64-byte integrityCheckedRepresentation (seed || SHA3-256(pk))
-	public let seed: Data  // 32-byte seedRepresentation
+	public private(set) var privateKey: Data  // 64-byte integrityCheckedRepresentation (seed || SHA3-256(pk))
+	public private(set) var seed: Data  // 32-byte seedRepresentation
+
+	public init(publicKey: Data, privateKey: Data, seed: Data) {
+		self.publicKey = publicKey
+		self.privateKey = privateKey
+		self.seed = seed
+	}
+
+	// Scrub both secret buffers in place. Call on the pair itself, not a copy: wiping a
+	// copied `Data` zeroes the copy and leaves the buffer this struct still holds.
+	public mutating func wipe() {
+		SecureBytes.wipe(&privateKey)
+		SecureBytes.wipe(&seed)
+	}
 }
 
 public struct AeadBox: Sendable, Equatable {

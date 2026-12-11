@@ -25,6 +25,18 @@ Outbound 443 works on restrictive networks where WireGuard/Tailscale UDP is
 blocked (spec §8.1). Devices never connect to each other through the hub; the
 hub is a persistent inbox so two devices need never be online simultaneously.
 
+## Upgrade order: relay first
+
+Deploy the relay (the Worker, or `vault relay` on Path A) **before** any client
+with post-quantum device keys (`pq-upgrade`, `set-device-pq`, `devicePqPub`)
+syncs through it, and before old and new clients share a vault. An older relay
+does not know `set-device-pq`. It stores it as an unknown entry type after only a
+signature check: it does not check the X-Wing key length or that the device
+signed its own key. Its membership never records device PQ keys, and it
+advertises no protocol version or `pq-v2` capability, so `vault pq-status` cannot
+tell whether the relay is ready. Upgrading the relay first means every PQ entry
+it relays has passed the same checks as on the clients.
+
 ## Two cleanly separated layers (spec §8.3)
 
 1. **Network gate — Cloudflare Access.** Front the hostname with an Access
