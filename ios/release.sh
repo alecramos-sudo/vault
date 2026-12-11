@@ -8,6 +8,7 @@
 #   ./release.sh inspect                   # signature, profile, entitlements and versions of the IPA
 #   ./release.sh validate                  # Apple's validation (needs the App Store Connect record)
 #   ASC_APP_ID=<id> ./release.sh upload    # upload that IPA
+#   ASC_APP_ID=<id> GROUP_ID=<id> ./release.sh testflight   # add this build to the internal group
 #
 # FeedbackKit is private, so the committed project doesn't reference it. `archive` exports
 # feedback-kit's FEEDBACK_KIT_REF (default origin/main) from FEEDBACK_KIT_DIR into
@@ -96,8 +97,16 @@ upload)
 	shasum -a 256 "$IPA"
 	asc builds upload --app "$ASC_APP_ID" --ipa "$IPA" --verify-timeout 60s
 	;;
+testflight)
+	[[ -n "${ASC_APP_ID:-}" && -n "${GROUP_ID:-}" ]] || { echo "set ASC_APP_ID and GROUP_ID" >&2; exit 2; }
+	build_id=$(asc builds info --app "$ASC_APP_ID" --build-number "$NUMBER" --version "$VERSION" --platform IOS --output json |
+		python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["id"])')
+	asc builds add-groups --build-id "$build_id" --group "$GROUP_ID"
+	asc builds info --build-id "$build_id" --output json |
+		python3 -c 'import json, sys; a = json.load(sys.stdin)["data"]["attributes"]; print(a.get("version"), a.get("processingState"))'
+	;;
 *)
-	sed -n '3,18p' "$0"
+	sed -n '3,19p' "$0"
 	exit 2
 	;;
 esac
