@@ -22,31 +22,9 @@ struct VaultMainView: View {
 			List(state.items, selection: $selection) { item in
 				Text(item.displayTitle).tag(item.displayTitle)
 			}
-			.navigationTitle(state.selectedVault ?? "Vault")
-			.toolbar {
-				ToolbarItemGroup {
-					Button { showAdd = true } label: { Image(systemName: "plus") }
-						.help("Add item")
-					Menu {
-						Button("Authorize a new device…") { sheet = .enroll }
-						Button("Add a person to this vault…") { sheet = .addPerson }
-						Divider()
-						Button("Enable Touch ID / keychain") {
-							Task {
-								if let p = await state.enableKeystore() { keystoreNote = "keystore enabled → \(p)" }
-							}
-						}
-						Button("Relay settings…") { sheet = .relay }
-						Divider()
-						Button("Switch vault / lock") { state.lock() }
-						AppMenuItems()
-					} label: {
-						Image(systemName: "ellipsis.circle")
-					}
-					Button { state.lock() } label: { Image(systemName: "lock") }
-						.help("Lock")
-				}
-			}
+			// macOS 26 sizes the sidebar from its content's ideal width, not the column width.
+			.frame(minWidth: 180, idealWidth: 220, maxWidth: 320)
+			.navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
 		} detail: {
 			if let selection {
 				ItemDetailView(title: selection)
@@ -55,6 +33,12 @@ struct VaultMainView: View {
 				ContentUnavailableView("Select an item", systemImage: "key")
 			}
 		}
+		// The menu bar panel is sized by RootView's .fixedSize(), i.e. this view's ideal size;
+		// a split view has almost none, so without this the panel shrinks to the status bar.
+		.frame(idealWidth: 680, idealHeight: 440)
+		// The menu bar panel has no title bar, so `.toolbar` items never show; the
+		// actions live in a header row instead.
+		.safeAreaInset(edge: .top, spacing: 0) { header }
 		.safeAreaInset(edge: .bottom) { SyncStatusBar(keystoreNote: keystoreNote) }
 		.sheet(isPresented: $showAdd) { AddItemView() }
 		.sheet(item: $sheet) { which in
@@ -65,6 +49,38 @@ struct VaultMainView: View {
 			}
 		}
 		.task { await state.refresh() }
+	}
+
+	private var header: some View {
+		HStack(spacing: 12) {
+			Text(state.selectedVault ?? "Vault").font(.headline)
+			Spacer()
+			Button("Add Item", systemImage: "plus") { showAdd = true }
+				.help("Add item")
+			Menu("More", systemImage: "ellipsis.circle") {
+				Button("Authorize a new device…") { sheet = .enroll }
+				Button("Add a person to this vault…") { sheet = .addPerson }
+				Divider()
+				Button("Enable Touch ID / keychain") {
+					Task {
+						if let p = await state.enableKeystore() { keystoreNote = "keystore enabled → \(p)" }
+					}
+				}
+				Button("Relay settings…") { sheet = .relay }
+				Divider()
+				Button("Switch vault / lock") { state.lock() }
+				AppMenuItems()
+			}
+			.menuIndicator(.hidden)
+			.fixedSize()
+			Button("Lock", systemImage: "lock") { state.lock() }
+				.help("Lock")
+		}
+		.labelStyle(.iconOnly)
+		.buttonStyle(.borderless)
+		.padding(.horizontal, 12)
+		.padding(.vertical, 8)
+		.background(.bar)
 	}
 }
 
