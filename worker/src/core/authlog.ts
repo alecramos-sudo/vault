@@ -359,14 +359,18 @@ const resolveSigner = (state: Membership, e: LogEntry): string => {
 	}
 };
 
+// The key a signer is revoked under: device and user ids are separate namespaces.
+const signerKey = (kind: "user" | "device", id: string): string => `${kind}:${id}`;
+
 // `hash` is this entry's own hash; `ancestorHashes` is the set of entries
 // causally before it (transitive parents). Only remove-device consults them.
+// Returns the signer keys a removal revoked (empty for every other type).
 const applyEntry = (
 	state: Membership,
 	e: LogEntry,
 	hash: string,
 	ancestorHashes: Set<string>,
-): void => {
+): string[] => {
 	const b = e.body;
 	switch (b.type) {
 		case "genesis":
@@ -396,12 +400,15 @@ const applyEntry = (
 			break;
 		case "remove-user": {
 			const m = state.members.get(b.userId);
-			if (m) {
-				m.active = false;
-				m.devices.clear();
-				m.pendingDevices.clear();
-			}
-			break;
+			if (!m) return [];
+			const revoked = [
+				signerKey("user", b.userId),
+				...[...m.devices.keys(), ...m.pendingDevices.keys()].map((d) => signerKey("device", d)),
+			];
+			m.active = false;
+			m.devices.clear();
+			m.pendingDevices.clear();
+			return revoked;
 		}
 		case "add-device": {
 			const m = state.members.get(b.userId);
@@ -437,7 +444,7 @@ const applyEntry = (
 		}
 		case "remove-device": {
 			const m = state.members.get(b.userId);
-			if (!m) break;
+			if (!m) return [];
 			// Revocation is transitive over the enrollment delegation tree, but only
 			// for enrollments that are NOT causally before this removal. A device the
 			// removed device enrolled earlier (e.g. the owner's phone, enrolled from a
@@ -455,8 +462,127 @@ const applyEntry = (
 						revoked.push(d.deviceId);
 				}
 			}
-			break;
+			return revoked.map((d) => signerKey("device", d));
 		}
+	}
+	return [];
+};
+
+// The DAG in canonical order, with each entry's causal ancestry. Computed in
+// topological order (parents precede their children in `order`).
+type CausalLog = {
+	order: LogEntry[];
+	hashes: string[];
+	ancestors: Map<string, Set<string>>;
+	genesis: number; // index of the root genesis in `order`
+};
+
+const causalLog = (entries: LogEntry[], expectedVaultId?: string): CausalLog => {
+	const order = linearize(entries);
+	const hashes = order.map(entryHash);
+	const ancestors = new Map<string, Set<string>>();
+	order.forEach((e, i) => {
+		const set = new Set<string>();
+		for (const p of e.parents) {
+			set.add(p);
+			for (const a of ancestors.get(p) ?? []) set.add(a);
+		}
+		ancestors.set(hashes[i]!, set);
+	});
+	const genesis = order.findIndex(
+		(e) =>
+			e.body.type === "genesis" &&
+			e.parents.length === 0 &&
+			(expectedVaultId === undefined || e.body.vaultId === expectedVaultId),
+	);
+	if (genesis < 0) throw new Error("auth log has no genesis");
+	return { order, hashes, ancestors, genesis };
+};
+
+// Neither entry is an ancestor of the other.
+const concurrent = (c: CausalLog, a: string, b: string): boolean =>
+	a !== b && !c.ancestors.get(a)!.has(b) && !c.ancestors.get(b)!.has(a);
+
+// One fold of the canonical order. `cutoffs` maps a revoked signer key to the
+// removals that revoked it; an entry by that signer that is concurrent with one
+// of those removals is skipped, wherever the hash order happened to place it.
+// Returns the state and the cutoffs this fold's applied removals imply.
+const fold = (
+	c: CausalLog,
+	cutoffs: Map<string, string[]>,
+	verified: Map<string, boolean>,
+): { state: Membership; cutoffs: Map<string, string[]> } => {
+	const root = c.order[c.genesis]!;
+	if (root.body.type !== "genesis") throw new Error("auth log has no genesis");
+	const state: Membership = {
+		vaultId: root.body.vaultId,
+		members: new Map(),
+		deviceKeys: new Map(),
+		deviceOwners: new Map(),
+		appliedHashes: new Set(),
+	};
+	const next = new Map<string, string[]>();
+	c.order.forEach((e, i) => {
+		// Exactly one genesis roots the DAG; ignore any others (different vault).
+		if (e.body.type === "genesis" && i !== c.genesis) return;
+		const hash = c.hashes[i]!;
+		const removals = cutoffs.get(signerKey(e.signerKind, e.signerId));
+		if (removals?.some((r) => concurrent(c, hash, r))) return;
+		try {
+			const signerPub = resolveSigner(state, e);
+			const vkey = `${hash}:${signerPub}`;
+			let ok = verified.get(vkey);
+			if (ok === undefined) {
+				ok = verify(
+					canonicalBytes(e.parents, e.body, e.signerId, e.signerKind),
+					Buffer.from(signerPub, "base64"),
+					Buffer.from(e.sig, "base64"),
+				);
+				verified.set(vkey, ok);
+			}
+			if (!ok) return; // bad signature — skip
+			for (const k of applyEntry(state, e, hash, c.ancestors.get(hash)!)) {
+				const list = next.get(k);
+				if (list) list.push(hash);
+				else next.set(k, [hash]);
+			}
+			state.appliedHashes.add(hash);
+		} catch {
+			// unauthorized signer / inapplicable entry — skip, keep folding the rest
+		}
+	});
+	return { state, cutoffs: next };
+};
+
+const cutoffsKey = (m: Map<string, string[]>): string =>
+	JSON.stringify(
+		[...m.entries()].map(([k, v]) => [k, [...v].sort()]).sort((a, b) => (a[0]! < b[0]! ? -1 : 1)),
+	);
+
+const replayCausal = (
+	entries: LogEntry[],
+	expectedVaultId?: string,
+): { state: Membership; log: CausalLog } => {
+	const log = causalLog(entries, expectedVaultId);
+	// Causal revocation: once a removal of X applies, X's entries count only if
+	// they are ancestors of that removal (or descend from it, where X must have
+	// been re-enrolled). Which removals apply depends on what was revoked, so fold
+	// until the set of cutoffs is stable: usually two folds, more when one removal
+	// decides whether another applies. Concurrent removals that knock each other
+	// out in a cycle (A removes B, B removes C, C removes A) never settle; the
+	// bound (one fold per removal) ends them at the same fold on every replica.
+	const removals = log.order.filter(
+		(e) => e.body.type === "remove-device" || e.body.type === "remove-user",
+	).length;
+	const verified = new Map<string, boolean>();
+	let cutoffs = new Map<string, string[]>();
+	let key = cutoffsKey(cutoffs);
+	for (let pass = 0; ; pass++) {
+		const r = fold(log, cutoffs, verified);
+		const nextKey = cutoffsKey(r.cutoffs);
+		if (nextKey === key || pass > removals) return { state: r.state, log };
+		cutoffs = r.cutoffs;
+		key = nextKey;
 	}
 };
 
@@ -474,54 +600,8 @@ const applyEntry = (
 // vault is accepted. The store-level import guard (engine.importAuthAndRotations)
 // additionally refuses any second genesis, so a same-vaultId forgery can never
 // enter a replica in the first place.
-export const replay = (entries: LogEntry[], expectedVaultId?: string): Membership => {
-	const order = linearize(entries);
-	// Causal ancestry per entry, computed in topological order (parents precede
-	// their children in `order`), so remove-device can distinguish a prior
-	// enrollment from a concurrent one.
-	const hashes = order.map(entryHash);
-	const ancestors = new Map<string, Set<string>>();
-	order.forEach((e, i) => {
-		const set = new Set<string>();
-		for (const p of e.parents) {
-			set.add(p);
-			for (const a of ancestors.get(p) ?? []) set.add(a);
-		}
-		ancestors.set(hashes[i]!, set);
-	});
-	const isRootGenesis = (e: LogEntry): boolean =>
-		e.body.type === "genesis" &&
-		e.parents.length === 0 &&
-		(expectedVaultId === undefined || e.body.vaultId === expectedVaultId);
-	const genesis = order.find(isRootGenesis);
-	if (!genesis || genesis.body.type !== "genesis") throw new Error("auth log has no genesis");
-
-	const state: Membership = {
-		vaultId: genesis.body.vaultId,
-		members: new Map(),
-		deviceKeys: new Map(),
-		deviceOwners: new Map(),
-		appliedHashes: new Set(),
-	};
-	order.forEach((e, i) => {
-		// Exactly one genesis roots the DAG; ignore any others (different vault).
-		if (e.body.type === "genesis" && e !== genesis) return;
-		try {
-			const signerPub = resolveSigner(state, e);
-			const ok = verify(
-				canonicalBytes(e.parents, e.body, e.signerId, e.signerKind),
-				Buffer.from(signerPub, "base64"),
-				Buffer.from(e.sig, "base64"),
-			);
-			if (!ok) return; // bad signature — skip
-			applyEntry(state, e, hashes[i]!, ancestors.get(hashes[i]!) ?? new Set());
-			state.appliedHashes.add(hashes[i]!);
-		} catch {
-			// unauthorized signer / inapplicable entry — skip, keep folding the rest
-		}
-	});
-	return state;
-};
+export const replay = (entries: LogEntry[], expectedVaultId?: string): Membership =>
+	replayCausal(entries, expectedVaultId).state;
 
 const KNOWN_TYPES = new Set([
 	"genesis",
@@ -533,41 +613,150 @@ const KNOWN_TYPES = new Set([
 	"set-device-pq",
 ]);
 
+// Limits on entries admission keeps only because an admitted entry descends
+// from them (see admissible). They have no effect at replay, so the limits only
+// bound what a key the log has seen can make the store hold.
+// Rejected ancestors kept per admission call.
+export const MAX_RETAINED_ANCESTORS = 64;
+// Parent hops from an admitted entry to a kept ancestor.
+export const MAX_RETAINED_DEPTH = 8;
+// Canonical (signed) bytes of one kept ancestor.
+export const MAX_RETAINED_ENTRY_BYTES = 4096;
+
+// Every signing key an applied entry introduced, by signer key: user keys
+// (genesis, add-user) and device keys (add-device, proven or not).
+const seenKeys = (log: CausalLog, m: Membership): Map<string, Set<string>> => {
+	const keys = new Map<string, Set<string>>();
+	const put = (k: string, pub: string) => {
+		const set = keys.get(k);
+		if (set) set.add(pub);
+		else keys.set(k, new Set([pub]));
+	};
+	log.order.forEach((e, i) => {
+		if (!m.appliedHashes.has(log.hashes[i]!)) return;
+		const b = e.body;
+		if (b.type === "genesis" || b.type === "add-user")
+			put(signerKey("user", b.userId), b.userSignPub);
+		else if (b.type === "add-device") put(signerKey("device", b.deviceId), b.deviceSignPub);
+	});
+	return keys;
+};
+
+const verifies = (e: LogEntry, pub: string): boolean => {
+	try {
+		return verify(
+			canonicalBytes(e.parents, e.body, e.signerId, e.signerKind),
+			Buffer.from(pub, "base64"),
+			Buffer.from(e.sig, "base64"),
+		);
+	} catch {
+		return false;
+	}
+};
+
 // Relay/peer admission (matches the Swift AuthLog.admissible): of `candidates`,
-// keep only entries that replay over `existing + candidates` actually applies,
-// plus correctly signed entries of unknown future types. Anything else — forged,
+// keep the entries replay over `existing + candidates` actually applies, plus
+// correctly signed entries of unknown future types. Anything else — forged,
 // unauthorized, or orphaned — is dropped, so an authorized token holder cannot
 // grow the append-only log with junk.
+//
+// One exception keeps the DAG whole: an entry replay rejects (e.g. by a device
+// whose removal is concurrent with it) is kept when an admitted entry descends
+// from it, so that descendant still linearizes on the next replay. It is kept
+// only if well-formed, rooted in this vault's genesis, signed by a key the log
+// has seen, and within the MAX_RETAINED_* limits; replay still decides that it
+// has no effect. An admitted entry whose ancestry is not complete is dropped and
+// requested again later.
 export const admissible = (
 	candidates: LogEntry[],
 	existing: LogEntry[],
 	expectedVaultId?: string,
 ): LogEntry[] => {
 	if (candidates.length === 0) return [];
-	let m: Membership;
+	let r: { state: Membership; log: CausalLog };
 	try {
-		m = replay([...existing, ...candidates], expectedVaultId);
+		r = replayCausal([...existing, ...candidates], expectedVaultId);
 	} catch {
 		return [];
 	}
-	return candidates.filter((e) => {
-		if (m.appliedHashes.has(entryHash(e))) return true;
+	const { state: m, log } = r;
+	const admitted = new Set<string>();
+	for (const e of candidates) {
+		if (!wellFormedEntry(e)) continue;
+		const h = entryHash(e);
+		if (m.appliedHashes.has(h)) {
+			admitted.add(h);
+			continue;
+		}
 		const type = (e.body as { type?: unknown }).type;
-		if (typeof type !== "string" || KNOWN_TYPES.has(type)) return false;
+		if (typeof type !== "string" || KNOWN_TYPES.has(type)) continue;
 		const pub =
 			e.signerKind === "user"
 				? m.members.get(e.signerId)?.signPub
 				: m.deviceKeys.get(e.signerId)?.toString("base64");
-		if (!pub) return false;
-		try {
-			return verify(
-				canonicalBytes(e.parents, e.body, e.signerId, e.signerKind),
-				Buffer.from(pub, "base64"),
-				Buffer.from(e.sig, "base64"),
-			);
-		} catch {
+		if (pub && verifies(e, pub)) admitted.add(h);
+	}
+
+	// Rejected ancestors of admitted entries, breadth-first by parent hops.
+	const held = new Set(existing.filter(wellFormedEntry).map(entryHash));
+	const byHash = new Map<string, LogEntry>();
+	for (const e of candidates) if (wellFormedEntry(e)) byHash.set(entryHash(e), e);
+	const placed = new Set(log.hashes);
+	const root = log.hashes[log.genesis]!;
+	const keys = seenKeys(log, m);
+	const retainable = (h: string): boolean => {
+		const e = byHash.get(h)!;
+		if (!placed.has(h) || !log.ancestors.get(h)!.has(root)) return false;
+		if (
+			canonicalBytes(e.parents, e.body, e.signerId, e.signerKind).length > MAX_RETAINED_ENTRY_BYTES
+		)
 			return false;
+		for (const pub of keys.get(signerKey(e.signerKind, e.signerId)) ?? [])
+			if (verifies(e, pub)) return true;
+		return false;
+	};
+	const retained = new Set<string>();
+	let frontier = [...admitted];
+	for (let depth = 1; depth <= MAX_RETAINED_DEPTH && frontier.length > 0; depth++) {
+		const next = new Set<string>();
+		for (const h of frontier)
+			for (const p of byHash.get(h)!.parents)
+				if (byHash.has(p) && !held.has(p) && !admitted.has(p) && !retained.has(p)) next.add(p);
+		frontier = [];
+		for (const p of [...next].sort()) {
+			if (retained.size >= MAX_RETAINED_ANCESTORS) break;
+			if (!retainable(p)) continue;
+			retained.add(p);
+			frontier.push(p);
 		}
+	}
+
+	// Keep only entries whose every parent is stored or kept (topological order),
+	// then drop kept ancestors no remaining admitted entry descends from.
+	const present = new Set(held);
+	for (const h of log.hashes) {
+		if (!admitted.has(h) && !retained.has(h)) continue;
+		if (byHash.get(h)!.parents.every((p) => present.has(p))) present.add(h);
+		else {
+			admitted.delete(h);
+			retained.delete(h);
+		}
+	}
+	// An admitted entry replay could not place (an ancestor never arrived).
+	for (const h of admitted) if (!placed.has(h)) admitted.delete(h);
+	const needed = new Set<string>();
+	const stack = [...admitted];
+	while (stack.length > 0) {
+		for (const p of byHash.get(stack.pop()!)!.parents)
+			if (retained.has(p) && !needed.has(p)) {
+				needed.add(p);
+				stack.push(p);
+			}
+	}
+	return candidates.filter((e) => {
+		if (!wellFormedEntry(e)) return false;
+		const h = entryHash(e);
+		return admitted.has(h) || needed.has(h);
 	});
 };
 

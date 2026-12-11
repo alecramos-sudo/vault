@@ -356,9 +356,13 @@ public enum AuthLog {
 		}
 	}
 
+	// The key a signer is revoked under: device and user ids are separate namespaces.
+	static func signerKey(_ kind: SignerKind, _ id: String) -> String { "\(kind.rawValue):\(id)" }
+
+	// Returns the signer keys a removal revoked (empty for every other type).
 	private static func applyEntry(
 		_ state: inout Membership, _ e: LogEntry, hash: String, ancestors: Set<String>
-	) throws {
+	) throws -> [String] {
 		let b = e.body
 		func need(_ k: String) throws -> String {
 			guard let v = b.str(k) else { throw AuthError(message: "malformed") }
@@ -375,11 +379,16 @@ public enum AuthLog {
 				encPub: try need("userEncPub"), role: Role(rawValue: try need("role")) ?? .member,
 				active: true, addedByDeviceId: e.signerKind == .device ? e.signerId : nil)
 		case "remove-user":
-			state.members.update(try need("userId")) {
+			let userId = try need("userId")
+			guard let m = state.members[userId] else { return [] }
+			let revoked =
+				[signerKey(.user, userId)] + (m.devices.keys + m.pendingDevices.keys).map { signerKey(.device, $0) }
+			state.members.update(userId) {
 				$0.active = false
 				$0.devices.removeAll()
 				$0.pendingDevices.removeAll()
 			}
+			return revoked
 		case "add-device":
 			let userId = try need("userId")
 			guard state.members.has(userId) else { throw AuthError(message: "add-device for unknown user") }
@@ -414,9 +423,9 @@ public enum AuthLog {
 			state.deviceOwners[deviceId] = userId
 		case "remove-device":
 			let userId = try need("userId")
-			guard state.members.has(userId) else { break }
+			guard state.members.has(userId) else { return [] }
+			var revoked = [b.str("deviceId") ?? ""]
 			state.members.update(userId) { m in
-				var revoked = [b.str("deviceId") ?? ""]
 				var i = 0
 				while i < revoked.count {
 					let id = revoked[i]
@@ -429,13 +438,27 @@ public enum AuthLog {
 					i += 1
 				}
 			}
+			return revoked.map { signerKey(.device, $0) }
 		default: break
+		}
+		return []
+	}
+
+	// The DAG in canonical order, with each entry's causal ancestry (parents
+	// precede their children in `order`).
+	struct CausalLog {
+		var order: [LogEntry]
+		var hashes: [String]
+		var ancestors: [String: Set<String>]
+		var genesis: Int  // index of the root genesis in `order`
+
+		// Neither entry is an ancestor of the other.
+		func concurrent(_ a: String, _ b: String) -> Bool {
+			a != b && !(ancestors[a]?.contains(b) ?? false) && !(ancestors[b]?.contains(a) ?? false)
 		}
 	}
 
-	// Validate and fold the DAG into membership. Invalid/unauthorized entries are
-	// skipped; only a missing genesis is fatal. `expectedVaultId` pins the root.
-	public static func replay(_ entries: [LogEntry], expectedVaultId: String? = nil) throws -> Membership {
+	static func causalLog(_ entries: [LogEntry], expectedVaultId: String?) throws -> CausalLog {
 		let order = linearize(entries)
 		let hashes = order.map(entryHash)
 		var ancestors: [String: Set<String>] = [:]
@@ -447,29 +470,83 @@ public enum AuthLog {
 			}
 			ancestors[hashes[i]] = set
 		}
-		func isRoot(_ e: LogEntry) -> Bool {
-			e.body.type == "genesis" && e.parents.isEmpty
-				&& (expectedVaultId == nil || e.body.str("vaultId") == expectedVaultId)
-		}
-		guard let gi = order.firstIndex(where: isRoot), let vaultId = order[gi].body.str("vaultId") else {
-			throw AuthError(message: "auth log has no genesis")
-		}
-		var state = Membership(vaultId: vaultId)
-		for (i, e) in order.enumerated() {
-			if e.body.type == "genesis" && i != gi { continue }
+		guard
+			let gi = order.firstIndex(where: {
+				$0.body.type == "genesis" && $0.parents.isEmpty
+					&& (expectedVaultId == nil || $0.body.str("vaultId") == expectedVaultId)
+			}), order[gi].body.str("vaultId") != nil
+		else { throw AuthError(message: "auth log has no genesis") }
+		return CausalLog(order: order, hashes: hashes, ancestors: ancestors, genesis: gi)
+	}
+
+	// One fold of the canonical order. `cutoffs` maps a revoked signer key to the
+	// removals that revoked it; an entry by that signer that is concurrent with one
+	// of those removals is skipped, wherever the hash order happened to place it.
+	// Returns the state and the cutoffs this fold's applied removals imply.
+	private static func fold(
+		_ c: CausalLog, cutoffs: [String: [String]], verified: inout [String: Bool]
+	) -> (state: Membership, cutoffs: [String: [String]]) {
+		var state = Membership(vaultId: c.order[c.genesis].body.str("vaultId") ?? "")
+		var next: [String: [String]] = [:]
+		for (i, e) in c.order.enumerated() {
+			if e.body.type == "genesis" && i != c.genesis { continue }
+			let hash = c.hashes[i]
+			if let removals = cutoffs[signerKey(e.signerKind, e.signerId)],
+				removals.contains(where: { c.concurrent(hash, $0) })
+			{ continue }
 			do {
 				let signerPub = try resolveSigner(state, e)
-				let ok = VaultCrypto.verify(
-					canonicalBytes(parents: e.parents, body: e.body, signerId: e.signerId, signerKind: e.signerKind),
-					pub: Data(base64: signerPub), sig: Data(base64: e.sig))
+				let vkey = "\(hash):\(signerPub)"
+				let ok =
+					verified[vkey]
+					?? VaultCrypto.verify(
+						canonicalBytes(parents: e.parents, body: e.body, signerId: e.signerId, signerKind: e.signerKind),
+						pub: Data(base64: signerPub), sig: Data(base64: e.sig))
+				verified[vkey] = ok
 				if !ok { continue }
-				try applyEntry(&state, e, hash: hashes[i], ancestors: ancestors[hashes[i]] ?? [])
-				state.appliedHashes.insert(hashes[i])
+				for k in try applyEntry(&state, e, hash: hash, ancestors: c.ancestors[hash] ?? []) {
+					next[k, default: []].append(hash)
+				}
+				state.appliedHashes.insert(hash)
 			} catch {
 				continue  // unauthorized / inapplicable — skip, keep folding
 			}
 		}
-		return state
+		return (state, next)
+	}
+
+	private static func cutoffsKey(_ m: [String: [String]]) -> String {
+		Array(m.keys).jsSorted().map { k in k + "=" + m[k]!.jsSorted().joined(separator: ",") }.joined(separator: ";")
+	}
+
+	static func replayCausal(_ entries: [LogEntry], expectedVaultId: String?) throws -> (state: Membership, log: CausalLog) {
+		let log = try causalLog(entries, expectedVaultId: expectedVaultId)
+		// Causal revocation: once a removal of X applies, X's entries count only if
+		// they are ancestors of that removal (or descend from it, where X must have
+		// been re-enrolled). Which removals apply depends on what was revoked, so fold
+		// until the set of cutoffs is stable: usually two folds, more when one removal
+		// decides whether another applies. Concurrent removals that knock each other
+		// out in a cycle (A removes B, B removes C, C removes A) never settle; the
+		// bound (one fold per removal) ends them at the same fold on every replica.
+		let removals = log.order.filter { $0.body.type == "remove-device" || $0.body.type == "remove-user" }.count
+		var verified: [String: Bool] = [:]
+		var cutoffs: [String: [String]] = [:]
+		var key = cutoffsKey(cutoffs)
+		var pass = 0
+		while true {
+			let r = fold(log, cutoffs: cutoffs, verified: &verified)
+			let nextKey = cutoffsKey(r.cutoffs)
+			if nextKey == key || pass > removals { return (r.state, log) }
+			cutoffs = r.cutoffs
+			key = nextKey
+			pass += 1
+		}
+	}
+
+	// Validate and fold the DAG into membership. Invalid/unauthorized entries are
+	// skipped; only a missing genesis is fatal. `expectedVaultId` pins the root.
+	public static func replay(_ entries: [LogEntry], expectedVaultId: String? = nil) throws -> Membership {
+		try replayCausal(entries, expectedVaultId: expectedVaultId).state
 	}
 
 	public static func validRootGenesis(_ entry: LogEntry, expectedVaultId: String) -> Bool {
@@ -483,6 +560,39 @@ public enum AuthLog {
 
 	static let knownTypes: Set<String> = ["genesis", "add-user", "add-device", "prove-device", "remove-device", "remove-user", "set-device-pq"]
 
+	// Limits on entries admission keeps only because an admitted entry descends
+	// from them (see admissible). They have no effect at replay, so the limits only
+	// bound what a key the log has seen can make the store hold.
+	// Rejected ancestors kept per admission call.
+	public static let maxRetainedAncestors = 64
+	// Parent hops from an admitted entry to a kept ancestor.
+	public static let maxRetainedDepth = 8
+	// Canonical (signed) bytes of one kept ancestor.
+	public static let maxRetainedEntryBytes = 4096
+
+	// Every signing key an applied entry introduced, by signer key: user keys
+	// (genesis, add-user) and device keys (add-device, proven or not).
+	private static func seenKeys(_ log: CausalLog, _ m: Membership) -> [String: Set<String>] {
+		var keys: [String: Set<String>] = [:]
+		for (i, e) in log.order.enumerated() where m.appliedHashes.contains(log.hashes[i]) {
+			let b = e.body
+			switch b.type {
+			case "genesis", "add-user":
+				if let u = b.str("userId"), let k = b.str("userSignPub") { keys[signerKey(.user, u), default: []].insert(k) }
+			case "add-device":
+				if let d = b.str("deviceId"), let k = b.str("deviceSignPub") { keys[signerKey(.device, d), default: []].insert(k) }
+			default: break
+			}
+		}
+		return keys
+	}
+
+	private static func verifies(_ e: LogEntry, _ pub: String) -> Bool {
+		VaultCrypto.verify(
+			canonicalBytes(parents: e.parents, body: e.body, signerId: e.signerId, signerKind: e.signerKind),
+			pub: Data(base64: pub), sig: Data(base64: e.sig))
+	}
+
 	// Which of `candidates` are worth persisting. Only entries replay actually applied
 	// (validly signed AND authorized), plus entries of a type this version does not know
 	// that a known key signed (kept opaquely so upgraded clients can exchange them through
@@ -490,22 +600,93 @@ public enum AuthLog {
 	// or tailnet peer grow the append-only log without bound, and replay cost grows
 	// superlinearly with its size. An entry whose ancestors have not arrived yet is not
 	// admitted now; it is listed as lacking and requested again next round.
+	//
+	// One exception keeps the DAG whole: an entry replay rejects (e.g. by a device whose
+	// removal is concurrent with it) is kept when an admitted entry descends from it, so
+	// that descendant still linearizes on the next replay. It is kept only if well-formed,
+	// rooted in this vault's genesis, signed by a key the log has seen, and within the
+	// maxRetained* limits; replay still decides that it has no effect.
 	public static func admissible(_ candidates: [LogEntry], existing: [LogEntry], expectedVaultId: String?) -> [LogEntry] {
-		guard !candidates.isEmpty, let m = try? replay(existing + candidates, expectedVaultId: expectedVaultId) else { return [] }
-		return candidates.filter { e in
-			guard e.body.wellFormed else { return false }
+		guard !candidates.isEmpty, let r = try? replayCausal(existing + candidates, expectedVaultId: expectedVaultId) else {
+			return []
+		}
+		let (m, log) = r
+		var admitted = Set<String>()
+		for e in candidates where e.body.wellFormed {
 			let h = entryHash(e)
-			if m.appliedHashes.contains(h) { return true }
-			guard let t = e.body.type, !knownTypes.contains(t) else { return false }
+			if m.appliedHashes.contains(h) {
+				admitted.insert(h)
+				continue
+			}
+			guard let t = e.body.type, !knownTypes.contains(t) else { continue }
 			let pub: String?
 			switch e.signerKind {
 			case .user: pub = m.members[e.signerId]?.signPub
 			case .device: pub = m.deviceKeys[e.signerId].map { $0.base64 }
 			}
-			guard let pub else { return false }
-			return VaultCrypto.verify(
-				canonicalBytes(parents: e.parents, body: e.body, signerId: e.signerId, signerKind: e.signerKind),
-				pub: Data(base64: pub), sig: Data(base64: e.sig))
+			if let pub, verifies(e, pub) { admitted.insert(h) }
+		}
+
+		// Rejected ancestors of admitted entries, breadth-first by parent hops.
+		let held = Set(existing.filter { $0.body.wellFormed }.map(entryHash))
+		var byHash: [String: LogEntry] = [:]
+		for e in candidates where e.body.wellFormed { byHash[entryHash(e)] = e }
+		let placed = Set(log.hashes)
+		let root = log.hashes[log.genesis]
+		let keys = seenKeys(log, m)
+		func retainable(_ h: String) -> Bool {
+			let e = byHash[h]!
+			guard placed.contains(h), log.ancestors[h]?.contains(root) == true else { return false }
+			let size = canonicalBytes(parents: e.parents, body: e.body, signerId: e.signerId, signerKind: e.signerKind).count
+			guard size <= maxRetainedEntryBytes else { return false }
+			return (keys[signerKey(e.signerKind, e.signerId)] ?? []).contains { verifies(e, $0) }
+		}
+		var retained = Set<String>()
+		var frontier = Array(admitted)
+		var depth = 1
+		while depth <= maxRetainedDepth && !frontier.isEmpty {
+			var next = Set<String>()
+			for h in frontier {
+				for p in byHash[h]!.parents
+				where byHash[p] != nil && !held.contains(p) && !admitted.contains(p) && !retained.contains(p) {
+					next.insert(p)
+				}
+			}
+			frontier = []
+			for p in Array(next).jsSorted() {
+				if retained.count >= maxRetainedAncestors { break }
+				guard retainable(p) else { continue }
+				retained.insert(p)
+				frontier.append(p)
+			}
+			depth += 1
+		}
+
+		// Keep only entries whose every parent is stored or kept (topological order),
+		// then drop kept ancestors no remaining admitted entry descends from.
+		var present = held
+		for h in log.hashes where admitted.contains(h) || retained.contains(h) {
+			if byHash[h]!.parents.allSatisfy({ present.contains($0) }) {
+				present.insert(h)
+			} else {
+				admitted.remove(h)
+				retained.remove(h)
+			}
+		}
+		// An admitted entry replay could not place (an ancestor never arrived).
+		admitted.formIntersection(placed)
+		var needed = Set<String>()
+		var stack = Array(admitted)
+		while let h = stack.popLast() {
+			for p in byHash[h]!.parents where retained.contains(p) && !needed.contains(p) {
+				needed.insert(p)
+				stack.append(p)
+			}
+		}
+		return candidates.filter { e in
+			guard e.body.wellFormed else { return false }
+			let h = entryHash(e)
+			return admitted.contains(h) || needed.contains(h)
 		}
 	}
 
