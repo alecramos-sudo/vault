@@ -16,6 +16,9 @@ func childBaseEnv() -> [String: String] {
 }
 
 func runChild(_ e: VaultEngine, _ a: ParsedArgs, _ cmd: String, _ args: [String]) async throws -> Int32 {
+	#if os(iOS)
+		throw spawnUnsupported("run")
+	#else
 	let (env, missing) = try await e.resolveEnv(envFile: a.value("env") ?? "./.env", openVault: a.value("vault") ?? defaultVault)
 	if !missing.isEmpty {
 		let msg = "unresolved variables: \(missing.joined(separator: ", "))"
@@ -67,4 +70,5 @@ func runChild(_ e: VaultEngine, _ a: ParsedArgs, _ cmd: String, _ args: [String]
 		g.addTask { for await _ in exited {} }
 	}
 	return p.terminationReason == .uncaughtSignal ? 128 + p.terminationStatus : p.terminationStatus
+	#endif
 }

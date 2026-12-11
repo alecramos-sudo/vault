@@ -34,6 +34,10 @@ public enum ProcessRunner {
 	}
 
 	public static func run(_ bin: String, _ args: [String], input: Data = Data(), environment: [String: String]? = nil) async throws -> ProcessResult {
+		#if os(iOS)
+			// iOS apps cannot spawn processes; no keystore or command there needs one.
+			throw VaultError.invalidArgument("cannot launch \(bin): subprocesses are unavailable on iOS")
+		#else
 		guard let exe = resolve(bin) else { throw VaultError.invalidArgument("command not found: \(bin)") }
 		let p = Process()
 		p.executableURL = exe
@@ -59,9 +63,11 @@ public enum ProcessRunner {
 		for await _ in exited {}
 		// A signal-killed child must read as failure, never success.
 		return ProcessResult(code: p.terminationReason == .uncaughtSignal ? 128 + p.terminationStatus : p.terminationStatus, stdout: stdout, stderr: stderr)
+		#endif
 	}
 }
 
+#if !os(iOS)
 extension Process {
 	// Launches the process; the returned stream finishes when it exits. Use this, never
 	// `waitUntilExit()`: that polls the calling thread's run loop, and on a bare dispatch
@@ -74,3 +80,4 @@ extension Process {
 		return exited
 	}
 }
+#endif
