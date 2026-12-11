@@ -46,8 +46,10 @@ CODESIGN_ID="Developer ID Application: You (TEAMID)" ./build.sh
 ```
 
 `build.sh` builds the app (via `xcodebuild`, which links `../swift`) and code-signs it with
-the hardened runtime and the camera entitlement. With no `CODESIGN_ID` it ad-hoc signs (runs
-locally, cannot be notarized). arm64 only; it is what CI runs.
+the camera entitlement, inside-out (Sparkle.framework first). A real `CODESIGN_ID` adds the
+hardened runtime and a timestamp; with none it ad-hoc signs without the runtime, whose library
+validation would refuse the ad-hoc framework (runs locally, cannot be notarized). arm64 only;
+it is what CI runs.
 
 ## Releases
 
