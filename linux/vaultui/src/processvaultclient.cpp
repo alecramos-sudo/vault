@@ -455,7 +455,8 @@ void ProcessVaultClient::editItem(const QString &vault, QByteArray passphrase, c
             failEarly(tr("Field names cannot be empty or contain '='."));
             return;
         }
-        if (VaultFields::isReservedInternalKey(entry.first) || entry.first == QLatin1String("title")) {
+        // title=... is how the CLI renames an item, so only the internal keys are refused.
+        if (VaultFields::isReservedInternalKey(entry.first)) {
             failEarly(tr("Reserved internal field names cannot be edited."));
             return;
         }

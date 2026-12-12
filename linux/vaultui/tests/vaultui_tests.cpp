@@ -16,6 +16,7 @@
 
 #include "backend.h"
 #include "fakevaultclient.h"
+#include "passwordgenerator.h"
 #include "processvaultclient.h"
 #include "secretclipboard.h"
 #include "securebuffer.h"
@@ -23,6 +24,11 @@
 #include "translator.h"
 
 namespace {
+
+// QML enum values the tests read back: TextInput.Normal and .Password, Text.NoWrap.
+constexpr int kEchoNormal = 0;
+constexpr int kEchoPassword = 2;
+constexpr int kTextNoWrap = 0;
 
 bool writeFile(const QString &path, const QByteArray &contents) {
     QFile file(path);
@@ -540,22 +546,18 @@ private slots:
         QTRY_VERIFY(backend.detailReady());
         QVERIFY(backend.hasCachedDetailSecrets());
 
-        // Sensitive fields (totp) do not leak plaintext into detailFields while masked.
-        for (const QVariant &v : backend.detailFields()) {
-            const QVariantMap row = v.toMap();
-            if (row.value("key").toString() == "totp")
-                QVERIFY(row.value("value").toString().isEmpty());
-        }
+        // The one-time code row stands for the TOTP secret, so detailFields
+        // never lists it, masked or revealed.
+        auto listsTotp = [&backend] {
+            for (const QVariant &v : backend.detailFields())
+                if (v.toMap().value("key").toString() == "totp")
+                    return true;
+            return false;
+        };
+        QVERIFY(backend.hasTotp());
+        QVERIFY(!listsTotp());
         backend.togglePasswordRevealed();
-        bool sawTotp = false;
-        for (const QVariant &v : backend.detailFields()) {
-            const QVariantMap row = v.toMap();
-            if (row.value("key").toString() == "totp") {
-                QCOMPARE(row.value("value").toString(), QString("JBSWY3DPEHPK3PXP"));
-                sawTotp = true;
-            }
-        }
-        QVERIFY(sawTotp);
+        QVERIFY(!listsTotp());
 
         backend.lock();
         QVERIFY(!backend.hasCachedPassphrase());
@@ -752,7 +754,8 @@ private slots:
         // Failing to load B clears A's detail and keeps the load error visible.
         client->failTitle = "Item B";
         backend.selectItem("Item B");
-        QTRY_COMPARE(backend.errorMessage(), QString("simulated detail load error"));
+        // CLI errors are lowercase; the UI shows them as sentences.
+        QTRY_COMPARE(backend.errorMessage(), QString("Simulated detail load error"));
         QCOMPARE(backend.selectedTitle(), QString("Item B"));
         QVERIFY(!backend.hasDetail());
         QVERIFY(!backend.detailReady());
@@ -1142,7 +1145,7 @@ private slots:
 
         // 1. Stale Add commits after same vault re-unlocked -> reconciles list without dialog signal.
         client->holdAdd = true;
-        backend.addItem("Added Late", "login", "u1", "p1", "", "", "", 101);
+        backend.addItem("Late Added Login", "login", "u1", "p1", "", "", "", 101);
         QCOMPARE(client->heldAdds.size(), 1);
         backend.lock();
         backend.unlock("open-sesame");
@@ -1154,7 +1157,8 @@ private slots:
 
         // 2. Stale Add commits while re-unlock's stale list snapshot is in flight.
         client->holdAdd = true;
-        backend.addItem("Added During Unlock", "note", "", "", "", "", "hi", 102);
+        // Titled to sort after "Base Item", which the steps below expect selected first.
+        backend.addItem("Note Added During Unlock", "note", "", "", "", "", "hi", 102);
         QCOMPARE(client->heldAdds.size(), 1);
         backend.lock();
 
@@ -1421,6 +1425,25 @@ private slots:
         QVERIFY(stdinFile.open(QIODevice::ReadOnly));
         QCOMPARE(stdinFile.readAll(),
                  QByteArray("top-secret-pass\nusername=alice\npin=9988\nitem-pw-xyz\n"));
+
+        // A rename is a title=... line on the edit, like any field: never on argv.
+        called = false;
+        client.editItem("personal", QByteArray("top-secret-pass"), "My Login", "",
+                        {{"title", "Renamed Login"}}, [&](VaultVoidResult r) {
+                            outcome = r;
+                            called = true;
+                        });
+        QTRY_VERIFY(called);
+        QVERIFY2(outcome.ok, qPrintable(outcome.error));
+        argvFile.close();
+        QVERIFY(argvFile.open(QIODevice::ReadOnly));
+        const QByteArray editArgv = argvFile.readAll();
+        QVERIFY(editArgv.contains("edit\n"));
+        QVERIFY(editArgv.endsWith("--\nMy Login\n"));
+        QVERIFY(!editArgv.contains("Renamed Login"));
+        stdinFile.close();
+        QVERIFY(stdinFile.open(QIODevice::ReadOnly));
+        QCOMPARE(stdinFile.readAll(), QByteArray("top-secret-pass\ntitle=Renamed Login\n"));
     }
 
     void processClientResolvesBareBinaryViaPathAndRejectsReservedFields() {
@@ -2131,7 +2154,7 @@ private slots:
 
         client->setEditError("simulated edit error");
         QMetaObject::invokeMethod(editSaveBtn, "clicked");
-        QTRY_COMPARE(editDialog->property("errorText").toString(), QString("simulated edit error"));
+        QTRY_COMPARE(editDialog->property("errorText").toString(), QString("Simulated edit error"));
         QVERIFY(editDialog->property("opened").toBool());
         QVERIFY(editSaveBtn->isEnabled());
         auto *customNoteInput = item(editScroll, "editFieldInput_custom_note");
@@ -2190,7 +2213,7 @@ private slots:
 
         client->setAddError("simulated add error");
         QMetaObject::invokeMethod(addSubmit, "clicked");
-        QTRY_COMPARE(addDialog->property("errorText").toString(), QString("simulated add error"));
+        QTRY_COMPARE(addDialog->property("errorText").toString(), QString("Simulated add error"));
         QVERIFY(addDialog->property("opened").toBool());
         QCOMPARE(addTitle->property("text").toString(), QString("Draft Entry"));
         QCOMPARE(addUser->property("text").toString(), QString("draft-user"));
@@ -2582,6 +2605,13 @@ private slots:
         totpOnly.otp = {true, "482910", 25, 30, 6, "SHA1"};
         client->seedItem("personal", totpOnly);
 
+        // A secret the CLI can't turn into a code: no code row, so it stays listed.
+        VaultItemDetail brokenTotp;
+        brokenTotp.title = "Broken TOTP";
+        brokenTotp.itemType = "login";
+        brokenTotp.fields = {{"totp", "not-a-base32-secret"}};
+        client->seedItem("personal", brokenTotp);
+
         auto clipState = std::make_shared<FakeClipboardAdapter::State>();
         auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
         Backend backend(client, clip);
@@ -2607,9 +2637,13 @@ private slots:
         QTRY_VERIFY(backend.hasVaults());
         backend.unlock("open-sesame");
         QTRY_VERIFY(backend.detailReady());
+        // A to Z puts "Broken TOTP" first.
+        QCOMPARE(backend.detailTitle(), QString("Broken TOTP"));
+        QVERIFY(!backend.hasTotp());
         QVERIFY(backend.detailPasswords().isEmpty());
 
-        // 1. TOTP seed is masked by default and can be revealed via button or Ctrl+R without a password.
+        // 1. An unusable TOTP seed is listed masked and can be revealed via button or Ctrl+R
+        //    without a password, on one line that never wraps.
         auto totpText = [&]() -> QString {
             auto *label = item(window->contentItem(), "detailFieldValue_totp");
             return label ? label->property("text").toString() : QString();
@@ -2622,13 +2656,21 @@ private slots:
         QCOMPARE(totpText(), QString("••••••••••"));
 
         QMetaObject::invokeMethod(revealTotpBtn, "clicked");
-        QTRY_COMPARE(totpText(), QString("JBSWY3DPEHPK3PXP"));
+        QTRY_COMPARE(totpText(), QString("not-a-base32-secret"));
 
         QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
         QTRY_COMPARE(totpText(), QString("••••••••••"));
 
         QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
-        QTRY_COMPARE(totpText(), QString("JBSWY3DPEHPK3PXP"));
+        QTRY_COMPARE(totpText(), QString("not-a-base32-secret"));
+        QCOMPARE(item(window->contentItem(), "detailFieldValue_totp")->property("wrapMode").toInt(), kTextNoWrap);
+
+        // A usable seed shows only as the code: no second, raw totp row.
+        backend.selectItem("TOTP Only");
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "TOTP Only");
+        QVERIFY(backend.hasTotp());
+        QTRY_VERIFY(!item(window->contentItem(), "detailFieldValue_totp"));
+        QVERIFY(!item(window->contentItem(), "revealFieldButton_totp"));
 
         // 2. Backend::editItem rejects duplicate keys directly as defense-in-depth.
         QSignalSpy editFailSpy(&backend, &Backend::editFailed);
@@ -2652,10 +2694,19 @@ private slots:
         QMetaObject::invokeMethod(editDialog, "open");
         QTRY_VERIFY(editDialog->property("opened").toBool());
 
-        auto *userInput = item(editScroll, "editFieldInput_username");
+        auto *userInput = editDialog->findChild<QQuickItem *>("editUsernameField");
         QVERIFY(userInput);
+        QCOMPARE(userInput->property("text").toString(), QString("seed-user"));
         userInput->setProperty("text", "C");
-        QMetaObject::invokeMethod(userInput, "textEdited");
+
+        // The TOTP secret is masked in the edit form like the password, until revealed.
+        auto *totpInput = editDialog->findChild<QQuickItem *>("editTotpField");
+        auto *totpReveal = editDialog->findChild<QQuickItem *>("editTotpRevealButton");
+        QVERIFY(totpInput && totpReveal);
+        QCOMPARE(totpInput->property("text").toString(), QString("JBSWY3DPEHPK3PXP"));
+        QCOMPARE(totpInput->property("echoMode").toInt(), kEchoPassword);
+        QMetaObject::invokeMethod(totpReveal, "clicked");
+        QCOMPARE(totpInput->property("echoMode").toInt(), kEchoNormal);
 
         // Adding " username " duplicates existing "username": rejected, focuses existing row.
         newKey->setProperty("text", " username ");
@@ -2691,6 +2742,246 @@ private slots:
             }
             return false;
         }());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void itemsSortAToZIgnoringCase() {
+        auto *client = new FakeVaultClient(this);
+        client->addVault("personal", "open-sesame");
+        for (const char *title : {"zeta", "Item 10", "Alpha", "Item 9", "beta"}) {
+            VaultItemDetail detail;
+            detail.title = title;
+            detail.itemType = "note";
+            client->seedItem("personal", detail);
+        }
+        auto *clip = new SecretClipboard(
+            std::make_unique<FakeClipboardAdapter>(std::make_shared<FakeClipboardAdapter::State>()), 5000, this);
+        Backend backend(client, clip);
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+
+        auto titles = [&backend] {
+            QStringList out;
+            for (const QVariant &row : backend.filteredItems())
+                out << row.toMap().value("title").toString();
+            return out;
+        };
+        QCOMPARE(titles(), (QStringList{"Alpha", "beta", "Item 9", "Item 10", "zeta"}));
+        QCOMPARE(backend.detailTitle(), QString("Alpha"));
+
+        backend.setSearchQuery("item");
+        QCOMPARE(titles(), (QStringList{"Item 9", "Item 10"}));
+    }
+
+    void generatedPasswordsUseEveryClass() {
+        const QString symbols = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+        QSet<QString> seen;
+        for (int i = 0; i < 200; ++i) {
+            const QString password = PasswordGenerator::generate();
+            QCOMPARE(password.size(), PasswordGenerator::kDefaultLength);
+            bool lower = false, upper = false, digit = false, symbol = false;
+            for (const QChar c : password) {
+                lower |= c.isLower();
+                upper |= c.isUpper();
+                digit |= c.isDigit();
+                symbol |= symbols.contains(c);
+                QVERIFY2(c.isLetterOrNumber() || symbols.contains(c), qPrintable(password));
+            }
+            QVERIFY2(lower && upper && digit && symbol, qPrintable(password));
+            seen.insert(password);
+        }
+        QCOMPARE(seen.size(), 200);
+        QCOMPARE(PasswordGenerator::generate(3).size(), PasswordGenerator::kMinimumLength);
+        QCOMPARE(PasswordGenerator::generate(1000).size(), PasswordGenerator::kMaximumLength);
+
+        Backend backend(makeTestClient(this));
+        QCOMPARE(backend.generatePassword().size(), PasswordGenerator::kDefaultLength);
+    }
+
+    void editRenamesItemAndRejectsTakenTitle() {
+        auto *client = makeTestClient(this);
+        auto *clip = new SecretClipboard(
+            std::make_unique<FakeClipboardAdapter>(std::make_shared<FakeClipboardAdapter::State>()), 5000, this);
+        Backend backend(client, clip);
+        backend.loadVaults();
+        QTRY_COMPARE(backend.selectedVault(), QString("personal"));
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailTitle(), QString("Example Mail"));
+        const QString itemId = backend.selectedItemId();
+
+        QSignalSpy failed(&backend, &Backend::editFailed);
+        QSignalSpy succeeded(&backend, &Backend::editSucceeded);
+        backend.editItem("Example Mail", "", {}, "", 7, "Recovery Note");
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(failed.first().at(1).toInt(), 7);
+        QCOMPARE(backend.detailTitle(), QString("Example Mail"));
+
+        // The same title, or one that only differs by padding, is not a rename.
+        backend.editItem("Example Mail", "", {}, "", 8, " Example Mail ");
+        QCOMPARE(succeeded.count(), 1);
+
+        backend.editItem("Example Mail", "", {}, "", 9, "  Webmail  ");
+        QTRY_COMPARE(succeeded.count(), 2);
+        QCOMPARE(succeeded.last().at(0).toString(), QString("Webmail"));
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "Webmail");
+        QCOMPARE(backend.selectedItemId(), itemId);
+        QCOMPARE(backend.detailUsername(), QString("user@example.com"));
+        QCOMPARE(backend.detailPasswords(), QStringList{"pw-alpha-1"});
+    }
+
+    void windowShortcutsBeatSearchAndDialogsAnswerEnterAndEscape() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        auto *client = makeTestClient(this);
+        auto clipState = std::make_shared<FakeClipboardAdapter::State>();
+        auto *clip = new SecretClipboard(std::make_unique<FakeClipboardAdapter>(clipState), 5000, this);
+        Backend backend(client, clip);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(680, 480);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        backend.loadVaults();
+        QTRY_VERIFY(backend.hasVaults());
+        backend.unlock("open-sesame");
+        QTRY_VERIFY(backend.detailReady());
+        QCOMPARE(backend.detailTitle(), QString("Example Mail"));
+
+        // 1. The search field has focus after unlock and would claim Ctrl+U and
+        //    Ctrl+Backspace for itself; the app's shortcuts win and the text stays.
+        auto *search = item(window->contentItem(), "searchField");
+        QVERIFY(search);
+        QTRY_VERIFY(search->hasActiveFocus());
+        typeText(window, "ex");
+        QTRY_COMPARE(backend.searchQuery(), QString("ex"));
+        QTRY_VERIFY(backend.detailReady());
+
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_COMPARE(clipState->text, QString("user@example.com"));
+        QCOMPARE(search->property("text").toString(), QString("ex"));
+
+        auto *deleteDialog = window->findChild<QObject *>("deleteDialog");
+        auto *deleteCancel = deleteDialog->findChild<QQuickItem *>("deleteCancelButton");
+        QVERIFY(deleteDialog && deleteCancel);
+        QTest::keyClick(window, Qt::Key_Backspace, Qt::ControlModifier);
+        QTRY_VERIFY(deleteDialog->property("opened").toBool());
+        QCOMPARE(search->property("text").toString(), QString("ex"));
+        // Cancel holds the default focus, so Return keeps the item.
+        QTRY_VERIFY(deleteCancel->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!deleteDialog->property("visible").toBool());
+        QCOMPARE(backend.totalItemCount(), 2);
+
+        // Escape in the search field still clears the search.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(backend.searchQuery(), QString());
+
+        // 2. New item: secrets masked, Generate fills a password, Return in a field
+        //    submits only once the form is valid, Escape cancels.
+        auto *addDialog = window->findChild<QObject *>("addDialog");
+        auto *addTitle = addDialog->findChild<QQuickItem *>("addTitleField");
+        auto *addPassword = addDialog->findChild<QQuickItem *>("addPasswordField");
+        auto *addTotp = addDialog->findChild<QQuickItem *>("addTotpField");
+        auto *generate = addDialog->findChild<QQuickItem *>("addGeneratePasswordButton");
+        QVERIFY(addTitle && addPassword && addTotp && generate);
+
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        QTRY_VERIFY(addTitle->hasActiveFocus());
+        QCOMPARE(addPassword->property("echoMode").toInt(), kEchoPassword);
+        QCOMPARE(addTotp->property("echoMode").toInt(), kEchoPassword);
+
+        QTest::keyClick(window, Qt::Key_Return);
+        QTest::qWait(50);
+        QVERIFY(addDialog->property("opened").toBool());
+
+        typeText(window, "Discard me");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!addDialog->property("visible").toBool());
+        QCOMPARE(backend.totalItemCount(), 2);
+
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        QTRY_VERIFY(addTitle->hasActiveFocus());
+        QCOMPARE(addTitle->property("text").toString(), QString());
+        QMetaObject::invokeMethod(generate, "clicked");
+        const QString generated = addPassword->property("text").toString();
+        QCOMPARE(generated.size(), PasswordGenerator::kDefaultLength);
+        typeText(window, "Typed Item");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!addDialog->property("visible").toBool());
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "Typed Item");
+        QCOMPARE(backend.detailPasswords(), QStringList{generated});
+
+        // 3. A revealed password stays on one line at the narrowest window.
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
+        auto *passwordLabel = item(window->contentItem(), "detailPasswordValue");
+        QVERIFY(passwordLabel);
+        QTRY_COMPARE(passwordLabel->property("text").toString(), generated);
+        QCOMPARE(passwordLabel->property("wrapMode").toInt(), kTextNoWrap);
+        QCOMPARE(passwordLabel->property("lineCount").toInt(), 1);
+
+        // 4. Edit shows the add form, filled in; Return in a field saves, renaming the item.
+        backend.selectItem("Example Mail");
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "Example Mail");
+        auto *editDialog = window->findChild<QObject *>("editDialog");
+        auto *editTitle = editDialog->findChild<QQuickItem *>("editTitleField");
+        auto *editUser = editDialog->findChild<QQuickItem *>("editUsernameField");
+        auto *editPassword = editDialog->findChild<QQuickItem *>("editPasswordField");
+        auto *editTotp = editDialog->findChild<QQuickItem *>("editTotpField");
+        auto *editUrl = editDialog->findChild<QQuickItem *>("editUrlField");
+        QVERIFY(editTitle && editUser && editPassword && editTotp && editUrl);
+        QVERIFY(!editDialog->findChild<QQuickItem *>("editFieldInput_totp"));
+        QVERIFY(!editDialog->findChild<QQuickItem *>("editFieldInput_username"));
+
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        QTRY_VERIFY(editTitle->hasActiveFocus());
+        QCOMPARE(editTitle->property("text").toString(), QString("Example Mail"));
+        QCOMPARE(editUser->property("text").toString(), QString("user@example.com"));
+        QCOMPARE(editPassword->property("text").toString(), QString("pw-alpha-1"));
+        QCOMPARE(editPassword->property("echoMode").toInt(), kEchoPassword);
+        QCOMPARE(editTotp->property("text").toString(), QString("JBSWY3DPEHPK3PXP"));
+        QCOMPARE(editTotp->property("echoMode").toInt(), kEchoPassword);
+        QCOMPARE(editUrl->property("text").toString(), QString("https://mail.example.com"));
+
+        editTitle->setProperty("text", "Mail Renamed");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!editDialog->property("visible").toBool());
+        QTRY_VERIFY(backend.detailReady() && backend.detailTitle() == "Mail Renamed");
+        QCOMPARE(backend.detailPasswords(), QStringList{"pw-alpha-1"});
+        QCOMPARE(backend.detailUsername(), QString("user@example.com"));
+
+        // Escape cancels an edit without saving.
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(editDialog->property("opened").toBool());
+        editTitle->setProperty("text", "Never Saved");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!editDialog->property("visible").toBool());
+        QTest::qWait(50);
+        QCOMPARE(backend.detailTitle(), QString("Mail Renamed"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

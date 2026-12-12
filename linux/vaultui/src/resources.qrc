@@ -8,6 +8,7 @@
         <file alias="VaultButton.qml">VaultButton.qml</file>
         <file alias="VaultKeyCap.qml">VaultKeyCap.qml</file>
         <file alias="VaultScrollBar.qml">VaultScrollBar.qml</file>
+        <file alias="ItemForm.qml">ItemForm.qml</file>
         <file alias="vaultui.svg">../share/vaultui.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>

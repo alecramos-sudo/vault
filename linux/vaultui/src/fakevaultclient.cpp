@@ -344,6 +344,9 @@ void FakeVaultClient::editItem(const QString &vault, QByteArray passphrase, cons
                 for (const auto &entry : fields) {
                     if (entry.first == "password") {
                         item.passwords = entry.second.isEmpty() ? QStringList{} : QStringList{entry.second};
+                    } else if (entry.first == "title") {
+                        item.title = entry.second;
+                        item.fields.insert("title", entry.second);
                     } else {
                         item.fields.insert(entry.first, entry.second);
                     }

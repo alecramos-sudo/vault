@@ -9,9 +9,9 @@ A native C++ and Qt Quick desktop client for the `vault` password manager CLI on
 ## Features
 
 - Passphrase unlock with vault selection
-- Type-to-search item list across logins, notes, cards, and identities
+- Type-to-search item list across logins, notes, cards, and identities, sorted A to Z
 - Item detail view with masked password reveal, one-time code (TOTP) countdown, and copy actions for username, password, TOTP, and custom fields
-- Add, edit, and remove items
+- Add, edit (including renaming), and remove items in one shared form where Enter saves, Escape cancels, the password and TOTP secret stay masked until revealed, and a generator fills a random 24-character password from the system's secure random source
 - Manual lock (`Ctrl+L`) and automatic idle lock after 5 minutes, wiping the in-memory passphrase and cached secrets
 - Secret clipboard copies offer `x-kde-passwordManagerHint=secret` so clipboard-history tools skip them, and automatically clear the clipboard after 30 seconds only if it still holds the same value
 - Follows the desktop theme (dark and light), Hyprland window rounding, and desktop language live (including RTL mirroring)
