@@ -16,6 +16,7 @@ public struct TotpParams: Sendable, Equatable {
 public struct TotpResult: Sendable, Equatable {
 	public var code: String
 	public var expiresInSec: Int
+	public var expiresAtMs: Int64
 	public var period: Int
 	public var digits: Int
 	public var algorithm: TotpAlgorithm
@@ -100,10 +101,16 @@ public enum TOTP {
 		guard p.period > 0 else { throw TotpError(description: "invalid TOTP period: \(p.period)") }
 		let key = try base32Decode(p.secret)
 		guard !key.isEmpty else { throw TotpError(description: "empty TOTP secret") }
-		let epoch = Int(atMs / 1000)
+		let epochSec = atMs / 1000
+		let periodSec = Int64(p.period)
+		let counter = epochSec / periodSec
+		let periodStartSec = counter * periodSec
+		let (expiresAtSec, ov1) = periodStartSec.addingReportingOverflow(periodSec)
+		let (expiresAtMs, ov2) = expiresAtSec.multipliedReportingOverflow(by: 1000)
+		guard !ov1 && !ov2 else { throw TotpError(description: "invalid TOTP period: \(p.period)") }
 		return TotpResult(
-			code: hotp(key: key, counter: UInt64(epoch / p.period), algorithm: p.algorithm, digits: p.digits),
-			expiresInSec: p.period - (epoch % p.period), period: p.period, digits: p.digits,
-			algorithm: p.algorithm)
+			code: hotp(key: key, counter: UInt64(counter), algorithm: p.algorithm, digits: p.digits),
+			expiresInSec: Int(periodSec - (epochSec % periodSec)), expiresAtMs: expiresAtMs, period: p.period,
+			digits: p.digits, algorithm: p.algorithm)
 	}
 }

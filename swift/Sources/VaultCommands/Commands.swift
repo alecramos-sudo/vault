@@ -19,11 +19,11 @@ let help = """
 	Vault & items
 	  init [--keychain]            Create a vault + personal keys; bootstrap the auth log
 	  add <title> [--type login|note|card|identity] [--field k=v ...] [--password]
-	  get <title> [--field name]   Show an item (or one field)
+	  get (<title> | --id <itemId>) [--field name]   Show an item (or one field)
 	  list                         List item titles
-	  edit <title> [--type <t>] [--field k=v...]   Update fields and/or the item type
-	  rm <title>                   Delete (tombstone) an item
-	  totp <title> [--name <field>]  Print the current RFC-6238 TOTP code
+	  edit (<title> | --id <itemId>) [--type <t>] [--field k=v...]   Update fields and/or the item type
+	  rm (<title> | --id <itemId>)                   Delete (tombstone) an item
+	  totp (<title> | --id <itemId>) [--name <field>]  Print the current RFC-6238 TOTP code
 
 	Vaults & keys
 	  vaults                       List local vaults
@@ -146,10 +146,44 @@ func readStdinFields(_ a: ParsedArgs, into fields: inout ItemFields) throws {
 	}
 }
 
+enum ItemSelector: Equatable, Sendable {
+	case title(String)
+	case id(String)
+}
+
+func parseItemSelector(_ a: ParsedArgs, _ rest: [String], usage: String) throws -> ItemSelector {
+	let id = a.value("id")
+	let title = rest.first
+	if id != nil && title != nil {
+		throw VaultError.invalidArgument("cannot specify both <title> and --id (usage: \(usage))")
+	}
+	if let id {
+		guard !id.isEmpty else {
+			throw VaultError.invalidArgument("--id must not be empty (usage: \(usage))")
+		}
+		return .id(id)
+	}
+	if let title {
+		return .title(title)
+	}
+	throw VaultError.invalidArgument("usage: \(usage)")
+}
+
+func lookupItem(_ e: VaultEngine, _ selector: ItemSelector) async throws -> ItemView {
+	switch selector {
+	case .title(let title):
+		guard let item = await e.item(title: title) else { throw VaultError.noSuchItem(title) }
+		return item
+	case .id(let id):
+		guard let item = await e.item(id: id) else { throw VaultError.notFound("no item with id \"\(id)\"") }
+		return item
+	}
+}
+
 func otpJSON(_ o: TotpResult) -> JSONValue {
 	.obj([
-		"code": .string(o.code), "expiresIn": .int(Int64(o.expiresInSec)), "period": .int(Int64(o.period)),
-		"digits": .int(Int64(o.digits)), "algorithm": .string(o.algorithm.rawValue),
+		"code": .string(o.code), "expiresIn": .int(Int64(o.expiresInSec)), "expiresAt": .int(o.expiresAtMs),
+		"period": .int(Int64(o.period)), "digits": .int(Int64(o.digits)), "algorithm": .string(o.algorithm.rawValue),
 	])
 }
 
@@ -229,9 +263,10 @@ func run(_ argv: [String]) async throws -> Int32 {
 		}
 
 	case "get":
-		guard let title = rest.first else { throw VaultError.invalidArgument("usage: vault get <title> [--field name]") }
+		let selector = try parseItemSelector(a, rest, usage: "vault get (<title> | --id <itemId>) [--field name]")
 		try await withEngine(a) { e in
-			guard let item = await e.item(title: title) else { throw VaultError.noSuchItem(title) }
+			let item = try await lookupItem(e, selector)
+			let title = item.title ?? ""
 			if let field = a.value("field") {
 				guard let v = field == "password" ? (item.passwords.isEmpty ? nil : item.passwords.joined(separator: "\n")) : item.fields[field]
 				else { throw VaultError.noSuchField(field) }
@@ -247,7 +282,7 @@ func run(_ argv: [String]) async throws -> Int32 {
 				text += "password: <\(item.passwords.count) conflicting values: \(item.passwords.joined(separator: " | "))>\n"
 			}
 			// A malformed secret simply omits the derived line rather than failing `get`.
-			let otp = item.fields["totp"].flatMap { try? TOTP.generate($0) }
+			let otp = item.fields["totp"].flatMap { try? TOTP.generate($0, atMs: CommandContext.current.nowMillis()) }
 			if let otp { text += "otp: \(otp.code) (expires in \(otp.expiresInSec)s)\n" }
 			var data: [JSONMember] = [
 				JSONMember("title", .string(title)), JSONMember("itemId", .string(item.itemId)),
@@ -275,9 +310,7 @@ func run(_ argv: [String]) async throws -> Int32 {
 		}
 
 	case "edit":
-		guard let title = rest.first else {
-			throw VaultError.invalidArgument("usage: vault edit <title> [--type <t>] [--field k=v ...]")
-		}
+		let selector = try parseItemSelector(a, rest, usage: "vault edit (<title> | --id <itemId>) [--type <t>] [--field k=v ...]")
 		let type = try parseItemType(a.value("type"))
 		var fields = try collectFields(a.all("field"))
 		try await withEngine(a) { e in
@@ -285,34 +318,55 @@ func run(_ argv: [String]) async throws -> Int32 {
 			if fields.isEmpty && type == nil {
 				throw VaultError.invalidArgument("nothing to update: pass --field k=v ... and/or --type <t>")
 			}
-			try await e.editItem(title: title, fields: fields, itemType: type)
-			var data = [JSONMember("title", .string(title))]
+			let label: String
+			let jsonTitle: String
+			switch selector {
+			case .title(let title):
+				try await e.editItem(title: title, fields: fields, itemType: type)
+				label = title
+				jsonTitle = title
+			case .id(let id):
+				let updated = try await e.editItem(id: id, fields: fields, itemType: type)
+				label = updated.title ?? id
+				jsonTitle = updated.title ?? ""
+			}
+			var data = [JSONMember("title", .string(jsonTitle))]
 			if let type { data.append(JSONMember("itemType", .string(type.rawValue))) }
-			emit("Updated \"\(title)\"\n", data)
+			emit("Updated \"\(label)\"\n", data)
 		}
 
 	case "rm":
-		guard let title = rest.first else { throw VaultError.invalidArgument("usage: vault rm <title>") }
+		let selector = try parseItemSelector(a, rest, usage: "vault rm (<title> | --id <itemId>)")
 		try await withEngine(a) { e in
-			try await e.removeItem(title: title)
-			emit("Removed \"\(title)\"\n", [JSONMember("title", .string(title))])
+			switch selector {
+			case .title(let title):
+				try await e.removeItem(title: title)
+				emit("Removed \"\(title)\"\n", [JSONMember("title", .string(title))])
+			case .id(let id):
+				let removed = try await e.removeItem(id: id)
+				let label = removed.title ?? id
+				emit("Removed \"\(label)\"\n", [JSONMember("title", .string(removed.title ?? ""))])
+			}
 		}
 
 	case "totp":
-		guard let title = rest.first else { throw VaultError.invalidArgument("usage: vault totp <title> [--name <field>]") }
+		let selector = try parseItemSelector(a, rest, usage: "vault totp (<title> | --id <itemId>) [--name <field>]")
 		try await withEngine(a) { e in
-			guard let item = await e.item(title: title) else { throw VaultError.noSuchItem(title) }
+			let item = try await lookupItem(e, selector)
+			let label = item.title ?? item.itemId
 			let name = a.value("name") ?? "totp"
 			guard let secret = item.fields[name] else {
-				throw VaultError.invalidArgument("item \"\(title)\" has no \"\(name)\" field (store a base32 secret or otpauth:// URI)")
+				throw VaultError.invalidArgument("item \"\(label)\" has no \"\(name)\" field (store a base32 secret or otpauth:// URI)")
 			}
 			// Unlike `get`, a malformed secret surfaces as an error here.
 			let otp: TotpResult
-			do { otp = try TOTP.generate(secret) } catch let e as TotpError { throw VaultError.invalidArgument(e.description) }
+			do { otp = try TOTP.generate(secret, atMs: CommandContext.current.nowMillis()) } catch let e as TotpError {
+				throw VaultError.invalidArgument(e.description)
+			}
 			if !jsonOutput { writeErr("(expires in \(otp.expiresInSec)s)\n") }
 			emit(
 				"\(otp.code)\n",
-				[JSONMember("title", .string(title))] + (otpJSON(otp).members ?? []))
+				[JSONMember("title", .string(item.title ?? ""))] + (otpJSON(otp).members ?? []))
 		}
 
 	case "vaults":
@@ -402,10 +456,13 @@ public enum VaultCommands {
 	// passphrase first, then `--field-stdin` values, then an item password), exactly
 	// as with `--passphrase-stdin`. `environment` overlays the process environment
 	// (e.g. relay credentials, which gate reachability, not confidentiality).
-	public static func execute(_ argv: [String], secrets: [String] = [], environment: [String: String] = [:]) async -> Output {
+	public static func execute(
+		_ argv: [String], secrets: [String] = [], environment: [String: String] = [:],
+		nowMillis: @escaping @Sendable () -> Int64 = { HLCCodec.nowMillis() }
+	) async -> Output {
 		let out = Capture(), err = Capture()
 		let env = ProcessInfo.processInfo.environment.merging(environment) { $1 }
-		let ctx = CommandContext(environment: env, isProcess: false, secrets: secrets, out: { out.add($0) }, err: { err.add($0) })
+		let ctx = CommandContext(environment: env, isProcess: false, secrets: secrets, nowMillis: nowMillis, out: { out.add($0) }, err: { err.add($0) })
 		let code: Int32 = await CommandContext.$current.withValue(ctx) {
 			ctx.json = argv.prefix { $0 != "--" }.contains("--json")
 			do { return try await run(argv) } catch {
