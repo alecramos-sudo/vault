@@ -47,12 +47,28 @@ export type AddUserEntry = {
 	role: Role;
 };
 
+export const XWING_PUB_BYTES = 1216;
+
+export const isValidPqPub = (b64: string): boolean => {
+	const raw = Buffer.from(b64, "base64");
+	return raw.length === XWING_PUB_BYTES && raw.toString("base64") === b64;
+};
+
 export type AddDeviceEntry = {
 	type: "add-device";
 	userId: string;
 	deviceId: string;
 	deviceSignPub: string; // base64 Ed25519 device public key
 	deviceEncPub: string; // base64 X25519 device public key
+	devicePqPub?: string; // base64 X-Wing (1216 B) device public key
+	createdAtMs?: number; // wall-clock ms when enrolled (for pending TTL)
+};
+
+export type SetDevicePqEntry = {
+	type: "set-device-pq";
+	userId: string;
+	deviceId: string;
+	devicePqPub: string; // base64 X-Wing (1216 B) device public key
 };
 
 // Proof of possession: signed by the device's OWN key (signerId === deviceId),
@@ -69,6 +85,7 @@ export type EntryBody =
 	| GenesisEntry
 	| AddUserEntry
 	| AddDeviceEntry
+	| SetDevicePqEntry
 	| ProveDeviceEntry
 	| RemoveDeviceEntry
 	| RemoveUserEntry;
@@ -165,6 +182,8 @@ export type Device = {
 	deviceId: string;
 	signPub: string;
 	encPub: string;
+	pqPub?: string;
+	createdAtMs?: number;
 	// A device key delegates enrollment authority only to descendants it signed.
 	// Removing it revokes a *concurrent* delegation too (see remove-device), so a
 	// racing/replayed enrollment cannot turn a removed device into a fresh
@@ -278,6 +297,8 @@ const resolveSigner = (state: Membership, e: LogEntry): string => {
 			// the key holder proves possession (prove-device).
 			if (b.deviceId !== deviceIdOf(b.deviceSignPub))
 				throw new Error("add-device deviceId must be derived from its signing key");
+			if (b.devicePqPub !== undefined && !isValidPqPub(b.devicePqPub))
+				throw new Error("add-device devicePqPub must be a 1216-byte base64 X-Wing public key");
 			// A newly-created identity has no device key yet, so its first device is
 			// signed by the user identity.  Once a device has ever existed, the user
 			// identity is no longer sufficient: Token B copies it to every device and
@@ -296,6 +317,16 @@ const resolveSigner = (state: Membership, e: LogEntry): string => {
 					"add-device requires an active device of the owning user (or an owner device)",
 				);
 			return signer.devices.get(e.signerId)!.signPub;
+		}
+		case "set-device-pq": {
+			if (e.signerKind !== "device" || e.signerId !== b.deviceId)
+				throw new Error("set-device-pq must be signed by the device itself");
+			const signer = activeDeviceMember(state, b.deviceId);
+			if (!signer || signer.userId !== b.userId)
+				throw new Error("set-device-pq requires an active device of that user");
+			if (!isValidPqPub(b.devicePqPub))
+				throw new Error("set-device-pq devicePqPub must be a 1216-byte base64 X-Wing public key");
+			return signer.devices.get(b.deviceId)!.signPub;
 		}
 		case "prove-device": {
 			if (e.signerKind !== "device" || e.signerId !== b.deviceId)
@@ -379,10 +410,18 @@ const applyEntry = (
 				deviceId: b.deviceId,
 				signPub: b.deviceSignPub,
 				encPub: b.deviceEncPub,
+				...(b.devicePqPub !== undefined ? { pqPub: b.devicePqPub } : {}),
+				...(b.createdAtMs !== undefined ? { createdAtMs: b.createdAtMs } : {}),
 				enrolledByDeviceId: e.signerKind === "device" ? e.signerId : undefined,
 				enrolledAtHash: hash,
 			});
 			m.hasEverHadDevice = true;
+			break;
+		}
+		case "set-device-pq": {
+			const m = state.members.get(b.userId);
+			const d = m?.devices.get(b.deviceId);
+			if (d) d.pqPub = b.devicePqPub;
 			break;
 		}
 		case "prove-device": {
@@ -491,6 +530,7 @@ const KNOWN_TYPES = new Set([
 	"prove-device",
 	"remove-device",
 	"remove-user",
+	"set-device-pq",
 ]);
 
 // Relay/peer admission (matches the Swift AuthLog.admissible): of `candidates`,

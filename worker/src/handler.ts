@@ -8,11 +8,16 @@
 // dependency-free ./core/wire.ts, so it bundles unchanged into the Workers runtime. Each transport injects its
 // storage, its authorization check, and its (optional) cheap op-hash verifier.
 
-import { acceptContiguous, wellFormedEntry } from "././core/wire.ts";
 import type { LogEntry } from "./core/authlog.ts";
 import type { OpEnvelope, VersionVector } from "./core/protocol.ts";
 import type { GrantRow, SyncRequest, SyncResponse, PushRequest } from "./core/protocol.ts";
 import type { RotationRecord } from "./core/rotation.ts";
+import {
+	RELAY_CAPABILITIES,
+	RELAY_PROTOCOL_VERSION,
+	acceptContiguous,
+	wellFormedEntry,
+} from "./core/wire.ts";
 
 // Storage the relay needs, team-partitioned. Implemented over Durable Object
 // SQL (Worker). All methods may be async (the DO API is).
@@ -82,7 +87,15 @@ export const handle = async (
 	store: RelayStorage,
 	deps: RelayDeps,
 ): Promise<RelayResponse> => {
-	if (req.method === "GET" && req.path === "/health") return { status: 200, body: { ok: true } };
+	if (req.method === "GET" && req.path === "/health")
+		return {
+			status: 200,
+			body: {
+				ok: true,
+				protocolVersion: RELAY_PROTOCOL_VERSION,
+				capabilities: [...RELAY_CAPABILITIES],
+			},
+		};
 	if (req.method !== "POST") return { status: 405, body: { error: "method not allowed" } };
 
 	if (!(await deps.authorize(req.header))) return { status: 403, body: { error: "forbidden" } };
@@ -101,6 +114,8 @@ export const handle = async (
 			// Of what the client listed, what the relay lacks: the client pushes only that.
 			lacksAuth: await store.authLacking(body.teamId, strings(body.authHashes)),
 			lacksRotations: await store.rotationsLacking(body.teamId, strings(body.rotationIds)),
+			relayProtocolVersion: RELAY_PROTOCOL_VERSION,
+			relayCapabilities: [...RELAY_CAPABILITIES],
 		};
 		return { status: 200, body: resp };
 	}

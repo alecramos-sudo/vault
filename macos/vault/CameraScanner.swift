@@ -7,7 +7,9 @@
 
 import AVFoundation
 import AppKit
+import CoreImage
 import SwiftUI
+import VaultCommands
 
 final class CameraScannerView: NSView, AVCaptureMetadataOutputObjectsDelegate {
 	private let session = AVCaptureSession()
@@ -65,9 +67,19 @@ final class CameraScannerView: NSView, AVCaptureMetadataOutputObjectsDelegate {
 		from connection: AVCaptureConnection
 	) {
 		guard !handled,
-			let qr = objects.first as? AVMetadataMachineReadableCodeObject,
-			let value = qr.stringValue
+			let qr = objects.first as? AVMetadataMachineReadableCodeObject
 		else { return }
+		let value: String?
+		if let desc = qr.descriptor as? CIQRCodeDescriptor,
+			let payload = TokenQR.extractByteModePayload(
+				errorCorrectedPayload: desc.errorCorrectedPayload, symbolVersion: desc.symbolVersion),
+			let encoded = TokenQR.decodeTokenA(payload)
+		{
+			value = encoded
+		} else {
+			value = qr.stringValue
+		}
+		guard let value else { return }
 		handled = true
 		session.stopRunning()
 		onScan(value)

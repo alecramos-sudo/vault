@@ -256,9 +256,12 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		if a.value("role") != nil { throw VaultError.invalidArgument("device roles come from signed membership; --role is only valid for share") }
 		let token = try readToken(a, as: TokenA.self)
 		let relay = try relayInfo(a)
+		if token.pqPub == nil {
+			writeErr("warning: LEGACY v1 TOKEN — NO PQ KEY (falling back to v1 SAS)\n")
+		}
 		try await withEngine(a) { e in
 			let b = try await e.deviceAdd(token, relay: relay)
-			let sas = await e.enrollmentSas(newDeviceSignPub: token.signPub)
+			let sas = await e.enrollmentSas(for: token)
 			emit("Verify SAS matches the new device: \(sas)\n\nToken B (show as QR / paste into 'device-confirm --token'):\n\n\(b.encoded)\n",
 				[JSONMember("sas", .string(sas)), JSONMember("tokenB", .string(b.encoded))])
 		}
@@ -278,16 +281,19 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		var pass = try readPassphrase("New passphrase for this device: ")
 		defer { SecureBytes.wipe(&pass) }
 		let t = try VaultEngine.inviteInit(store: store, password: pass)
-		emit("Invite Token (give to a vault admin to run 'share --token'):\n\n\(t.encoded)\n", [JSONMember("inviteToken", .string(t.encoded)), JSONMember("userId", .string(t.userId))])
+		emit("Invite Token (give to an upgraded PQ-capable vault admin to run 'share --token' so SAS codes match):\n\n\(t.encoded)\n", [JSONMember("inviteToken", .string(t.encoded)), JSONMember("userId", .string(t.userId))])
 
 	case "share":
 		let invite = try readToken(a, as: InviteToken.self)
 		let relay = try relayInfo(a)
 		let role = a.value("role").map { Role(rawValue: $0) } ?? .member
 		guard let role else { throw VaultError.invalidArgument("invalid role: \(a.value("role")!) (expected \"member\" or \"admin\")") }
+		if invite.devicePqPub == nil {
+			writeErr("warning: LEGACY v1 TOKEN — NO PQ KEY (falling back to v1 SAS)\n")
+		}
 		try await withEngine(a) { e in
 			let j = try await e.shareVault(invite, role: role, relay: relay)
-			let sas = await e.enrollmentSas(newDeviceSignPub: invite.deviceSignPub)
+			let sas = await e.enrollmentSas(for: invite)
 			emit("Verify SAS matches the joiner: \(sas)\n\nJoin Token (give back to the joiner for 'join --token'):\n\n\(j.encoded)\n",
 				[JSONMember("sas", .string(sas)), JSONMember("joinToken", .string(j.encoded))])
 		}
@@ -299,7 +305,7 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 		var pass = try readPassphrase()
 		defer { SecureBytes.wipe(&pass) }
 		let r = try await VaultEngine.joinConfirm(store: store, password: pass, token: token, keystore: try await requestedKeyStore(a))
-		emit("Joined vault as user \(r.userId). Verify SAS matches the admin: \(r.sas)\nRun 'vault sync --relay <url>' to publish your device and pull history.\n",
+		emit("Joined vault as user \(r.userId). Verify SAS matches the admin: \(r.sas)\n(If the SAS does not match, verify the admin ran an upgraded PQ-capable client.)\nRun 'vault sync --relay <url>' to publish your device and pull history.\n",
 			[JSONMember("userId", .string(r.userId)), JSONMember("sas", .string(r.sas))])
 
 	case "recovery-enable":
@@ -319,9 +325,12 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			// Re-enroll the member on a fresh device (their `vault auth` Token A).
 			let token = try readToken(a, as: TokenA.self)
 			let relay = try relayInfo(a)
+			if token.pqPub == nil {
+				writeErr("warning: LEGACY v1 TOKEN — NO PQ KEY (falling back to v1 SAS)\n")
+			}
 			try await withEngine(a) { e in
 				let b = try await e.recoverDevice(user, orgPrivate: orgKey, token: token, relay: relay)
-				let sas = await e.enrollmentSas(newDeviceSignPub: token.signPub)
+				let sas = await e.enrollmentSas(for: token)
 				writeErr("audit: recovery enrolled device \(token.deviceId) for user \(user) at \(ISO8601DateFormatter().string(from: Date()))\n")
 				emit("Recovery: verify SAS matches the member's new device: \(sas)\n\nToken B (member runs 'device-confirm --token'):\n\n\(b.encoded)\n\nThen sync so the enrollment reaches the relay, and have the member remove their lost devices.\n",
 					[JSONMember("userId", .string(user)), JSONMember("sas", .string(sas)), JSONMember("tokenB", .string(b.encoded))])
@@ -333,6 +342,109 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			emit("Recovered identity keys for user \(user):\n\n\(r)\n\nDeliver securely to the member so they can re-establish access.\n",
 				[JSONMember("userId", .string(user)), JSONMember("recovered", (try? JSONValue.parse(r)) ?? .null)])
 		}
+
+	case "pq-status":
+		let store = try openStore(a)
+		defer { store.close() }
+		var st = try VaultEngine.pqStatus(store: store)
+		if let relayURL = a.value("relay") {
+			let live = try await RelayClient.health(url: relayURL, auth: try relayAuth(a))
+			st.relayUrl = live.url
+			st.relayProtocolVersion = live.protocolVersion
+			st.relayCapabilities = live.capabilities
+			st.relayObservedAtMs = live.observedAtMs
+		}
+		func formatAge(_ ms: Int64?) -> String {
+			guard let ms else { return "legacy (no timestamp)" }
+			let sec = ms / 1000
+			if sec < 60 { return "\(sec)s" }
+			if sec < 3600 { return "\(sec / 60)m" }
+			if sec < 86_400 { return "\(sec / 3600)h" }
+			return "\(sec / 86_400)d"
+		}
+		var text = "Vault: \(st.vaultId) (epoch \(st.currentEpoch))\n"
+		let localPq = st.localPqKeyLost ? "lost, run pq-upgrade" : (st.localHasPqKey ? "yes" : "no")
+		text += "This device: \(st.deviceId) (local PQ key: \(localPq), published: \(st.localPublishedPqKey ? "yes" : "no"))\n"
+		text += "Active devices (\(st.activeDevices.count), all PQ ready: \(st.allActivePqReady ? "yes" : "no")):\n"
+		for d in st.activeDevices {
+			let me = d.isCurrentDevice ? " (this device)" : ""
+			text += "  \(d.deviceId) user=\(d.userId) role=\(d.role.rawValue) pq=\(d.hasPqKey ? "yes" : "no")\(me)\n"
+		}
+		if !st.pendingDevices.isEmpty {
+			text += "Pending devices (\(st.pendingDevices.count), stale: \(st.stalePendingCount)):\n"
+			for d in st.pendingDevices {
+				let staleTag = d.stale ? " [STALE]" : ""
+				text += "  \(d.deviceId) user=\(d.userId) pq=\(d.hasPqKey ? "yes" : "no") age=\(formatAge(d.ageMs))\(staleTag)\n"
+			}
+		}
+		if let url = st.relayUrl {
+			let ver = st.relayProtocolVersion.map { "v\($0)" } ?? "unknown"
+			let caps = st.relayCapabilities?.joined(separator: ",") ?? ""
+			text += "Relay: \(url) protocol=\(ver)\(caps.isEmpty ? "" : " capabilities=[\(caps)]")\n"
+		} else {
+			text += "Relay: none configured\n"
+		}
+		emit(text, [
+			JSONMember("vaultId", .string(st.vaultId)),
+			JSONMember("deviceId", .string(st.deviceId)),
+			JSONMember("currentEpoch", .int(Int64(st.currentEpoch))),
+			JSONMember("localHasPqKey", .bool(st.localHasPqKey)),
+			JSONMember("localPublishedPqKey", .bool(st.localPublishedPqKey)),
+			JSONMember("localPqKeyLost", .bool(st.localPqKeyLost)),
+			JSONMember("allActivePqReady", .bool(st.allActivePqReady)),
+			JSONMember("stalePendingCount", .int(Int64(st.stalePendingCount))),
+			JSONMember("activeDevices", .array(st.activeDevices.map(\.json))),
+			JSONMember("pendingDevices", .array(st.pendingDevices.map(\.json))),
+			JSONMember("relayUrl", st.relayUrl.map { .string($0) } ?? .null),
+			JSONMember("relayProtocolVersion", st.relayProtocolVersion.map { .int(Int64($0)) } ?? .null),
+			JSONMember("relayCapabilities", st.relayCapabilities.map { .array($0.map { .string($0) }) } ?? .null),
+			JSONMember("relayObservedAtMs", st.relayObservedAtMs.map { .int($0) } ?? .null),
+		])
+
+	case "pq-upgrade":
+		let store = try openStore(a)
+		defer { store.close() }
+		guard try VaultEngine.isInitialized(store) else { throw VaultError.notInitialized }
+		var pass = try readPassphrase()
+		defer { SecureBytes.wipe(&pass) }
+		let ks = try await keyStore(for: store)
+		let res = try await VaultEngine.pqUpgrade(store: store, password: pass, keystore: ks)
+		let explicitRelay = a.value("relay")
+		let saved = try VaultEngine.savedRelay(store)
+		let relayURL = explicitRelay ?? saved?.url
+		var synced = false
+		var syncNote: String?
+		if let relayURL {
+			do {
+				var au = try relayAuth(a)
+				au.accessId = au.accessId ?? saved?.accessId
+				let engine = try await VaultEngine.unlock(store: store, password: pass, keystore: ks)
+				_ = try await engine.syncWithRelay(url: relayURL, auth: au)
+				synced = true
+			} catch {
+				if explicitRelay != nil { throw error }
+				syncNote = describe(error)
+				writeErr("warning: local PQ upgrade succeeded, but relay sync failed (\(syncNote!)); run 'vault sync' when online\n")
+			}
+		}
+		var text: String
+		if res.alreadyUpgraded {
+			text = "Device \(res.deviceId) already has a published X-Wing PQ key.\n"
+		} else if res.replacedLostKey {
+			text = "Replaced the lost X-Wing PQ key on device \(res.deviceId) and appended set-device-pq.\n"
+		} else {
+			text = "Upgraded device \(res.deviceId) with an X-Wing PQ key and appended set-device-pq.\n"
+		}
+		if synced { text += "Synced with relay.\n" }
+		emit(text, [
+			JSONMember("deviceId", .string(res.deviceId)),
+			JSONMember("devicePqPub", .string(res.devicePqPub)),
+			JSONMember("alreadyUpgraded", .bool(res.alreadyUpgraded)),
+			JSONMember("replacedLostKey", .bool(res.replacedLostKey)),
+			JSONMember("entryHash", res.entryHash.map { .string($0) } ?? .null),
+			JSONMember("synced", .bool(synced)),
+			JSONMember("syncError", syncNote.map { .string($0) } ?? .null),
+		])
 
 	case "keystore":
 		let sub = rest.first ?? "status"

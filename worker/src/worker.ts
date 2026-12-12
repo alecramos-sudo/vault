@@ -35,6 +35,7 @@ import {
 	type GrantRow,
 } from "./core/protocol.ts";
 import { rotationAuthentic, verifiableRotations, type RotationRecord } from "./core/rotation.ts";
+import { RELAY_CAPABILITIES, RELAY_PROTOCOL_VERSION } from "./core/wire.ts";
 import { handle, type RelayStorage } from "./handler.ts";
 
 // Minimal Workers runtime typings (avoids a dependency on @cloudflare/workers-types).
@@ -410,9 +411,16 @@ export default {
 		try {
 			const url = new URL(req.url);
 			if (req.method === "GET" && url.pathname === "/health")
-				return new Response(JSON.stringify({ ok: true }), {
-					headers: { "content-type": "application/json" },
-				});
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						protocolVersion: RELAY_PROTOCOL_VERSION,
+						capabilities: [...RELAY_CAPABILITIES],
+					}),
+					{
+						headers: { "content-type": "application/json" },
+					},
+				);
 			if (req.method !== "POST") return jsonError(405, "method not allowed");
 
 			// Enforce the access gate at the EDGE, before reading the body or routing

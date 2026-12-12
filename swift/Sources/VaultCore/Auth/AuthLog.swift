@@ -38,12 +38,23 @@ public struct EntryBody: Sendable, Equatable {
 			]))
 	}
 	public static func addDevice(
-		userId: String, deviceId: String, deviceSignPub: String, deviceEncPub: String
+		userId: String, deviceId: String, deviceSignPub: String, deviceEncPub: String,
+		devicePqPub: String? = nil, createdAtMs: Int64? = nil
 	) -> EntryBody {
+		var m: [JSONMember] = [
+			JSONMember("type", "add-device"), JSONMember("userId", .string(userId)),
+			JSONMember("deviceId", .string(deviceId)), JSONMember("deviceSignPub", .string(deviceSignPub)),
+			JSONMember("deviceEncPub", .string(deviceEncPub)),
+		]
+		if let devicePqPub { m.append(JSONMember("devicePqPub", .string(devicePqPub))) }
+		if let createdAtMs { m.append(JSONMember("createdAtMs", .int(createdAtMs))) }
+		return EntryBody(raw: .object(m))
+	}
+	public static func setDevicePq(userId: String, deviceId: String, devicePqPub: String) -> EntryBody {
 		EntryBody(
 			raw: .obj([
-				"type": "add-device", "userId": .string(userId), "deviceId": .string(deviceId),
-				"deviceSignPub": .string(deviceSignPub), "deviceEncPub": .string(deviceEncPub),
+				"type": "set-device-pq", "userId": .string(userId), "deviceId": .string(deviceId),
+				"devicePqPub": .string(devicePqPub),
 			]))
 	}
 	public static func proveDevice(userId: String, deviceId: String) -> EntryBody {
@@ -57,14 +68,21 @@ public struct EntryBody: Sendable, Equatable {
 	}
 
 	// Structural check of an entry body.
-	var wellFormed: Bool {
+	public var wellFormed: Bool {
 		guard case .object = raw, let t = type else { return false }
 		func s(_ k: String) -> Bool { str(k) != nil }
 		switch t {
 		case "genesis":
 			return s("vaultId") && s("userId") && s("userSignPub") && s("userEncPub") && str("role") == "owner"
 		case "add-user": return s("userId") && s("userSignPub") && s("userEncPub") && s("role")
-		case "add-device": return s("userId") && s("deviceId") && s("deviceSignPub") && s("deviceEncPub")
+		case "add-device":
+			guard s("userId") && s("deviceId") && s("deviceSignPub") && s("deviceEncPub") else { return false }
+			if let pq = raw["devicePqPub"], pq.string == nil { return false }
+			if let ts = raw["createdAtMs"] {
+				guard let n = ts.int, AuthLog.validCreatedAtMs(n) != nil else { return false }
+			}
+			return true
+		case "set-device-pq": return s("userId") && s("deviceId") && s("devicePqPub")
 		case "prove-device", "remove-device": return s("userId") && s("deviceId")
 		case "remove-user": return s("userId")
 		default: return true  // newer entry type: relayed opaquely, skipped at replay
@@ -124,6 +142,8 @@ public struct Device: Sendable {
 	public var deviceId: String
 	public var signPub: String
 	public var encPub: String
+	public var pqPub: String?
+	public var createdAtMs: Int64?
 	public var enrolledByDeviceId: String?
 	public var enrolledAtHash: String
 }
@@ -151,6 +171,14 @@ public struct Membership: Sendable {
 struct AuthError: Error { let message: String }
 
 public enum AuthLog {
+	// Upper bound matching JavaScript's Number.MAX_SAFE_INTEGER (2^53 - 1) so Swift
+	// and the Cloudflare Worker accept the exact same `createdAtMs` range.
+	public static let maxCreatedAtMs: Int64 = 9_007_199_254_740_991
+
+	public static func validCreatedAtMs(_ ms: Int64) -> Int64? {
+		(0...maxCreatedAtMs).contains(ms) ? ms : nil
+	}
+
 	// The bytes that are signed and hashed; parents sorted for canonical form.
 	public static func canonicalBytes(
 		parents: [String], body: EntryBody, signerId: String, signerKind: SignerKind
@@ -179,15 +207,16 @@ public enum AuthLog {
 
 	// Entries not referenced as a parent by any other entry.
 	public static func heads(_ all: [LogEntry]) -> [String] {
+		let entries = all.filter { $0.body.wellFormed }
 		var referenced = Set<String>()
-		for e in all { for p in e.parents { referenced.insert(p) } }
-		return all.map(entryHash).filter { !referenced.contains($0) }.jsSorted()
+		for e in entries { for p in e.parents { referenced.insert(p) } }
+		return entries.map(entryHash).filter { !referenced.contains($0) }.jsSorted()
 	}
 
 	// Deterministic topological sort: smallest hash among ready entries first.
 	public static func linearize(_ entries: [LogEntry]) -> [LogEntry] {
 		var byHash: [String: LogEntry] = [:]
-		for e in entries { byHash[entryHash(e)] = e }
+		for e in entries where e.body.wellFormed { byHash[entryHash(e)] = e }
 		var placed = Set<String>()
 		var order: [LogEntry] = []
 		while true {
@@ -207,6 +236,11 @@ public enum AuthLog {
 		String(VaultCrypto.sha256(Data(base64: b64)).hex.prefix(16))
 	}
 
+	public static func isValidPqPub(_ b64: String) -> Bool {
+		let raw = Data(base64: b64)
+		return raw.count == VaultCrypto.xWingPublicKeySize && raw.base64 == b64
+	}
+
 	static func isAdmin(_ m: Member?) -> Bool {
 		guard let m else { return false }
 		return m.active && (m.role == .owner || m.role == .admin)
@@ -220,6 +254,7 @@ public enum AuthLog {
 
 	private static func resolveSigner(_ state: Membership, _ e: LogEntry) throws -> String {
 		let b = e.body
+		guard b.wellFormed else { throw AuthError(message: "malformed") }
 		func need(_ k: String) throws -> String {
 			guard let v = b.str(k) else { throw AuthError(message: "malformed") }
 			return v
@@ -259,6 +294,11 @@ public enum AuthLog {
 			guard try need("deviceId") == deviceId(ofSignPub: try need("deviceSignPub")) else {
 				throw AuthError(message: "add-device deviceId must be derived from its signing key")
 			}
+			if let pqPub = b.str("devicePqPub") {
+				guard isValidPqPub(pqPub) else {
+					throw AuthError(message: "add-device devicePqPub must be a 1216-byte base64 X-Wing public key")
+				}
+			}
 			if e.signerKind == .user {
 				if e.signerId != userId || target.hasEverHadDevice {
 					throw AuthError(message: "add-device bootstrap must be the user's first device")
@@ -273,6 +313,20 @@ public enum AuthLog {
 				throw AuthError(message: "add-device requires an active device of the owning user (or an owner device)")
 			}
 			return signer.devices[e.signerId]!.signPub
+		case "set-device-pq":
+			let userId = try need("userId")
+			let deviceId = try need("deviceId")
+			let pqPub = try need("devicePqPub")
+			guard e.signerKind == .device, e.signerId == deviceId else {
+				throw AuthError(message: "set-device-pq must be signed by the device itself")
+			}
+			guard let signer = activeDeviceMember(state, deviceId), signer.userId == userId,
+				let dev = signer.devices[deviceId]
+			else { throw AuthError(message: "set-device-pq requires an active device of that user") }
+			guard isValidPqPub(pqPub) else {
+				throw AuthError(message: "set-device-pq devicePqPub must be a 1216-byte base64 X-Wing public key")
+			}
+			return dev.signPub
 		case "prove-device":
 			let deviceId = try need("deviceId")
 			let userId = try need("userId")
@@ -332,10 +386,19 @@ public enum AuthLog {
 			let d = Device(
 				deviceId: try need("deviceId"), signPub: try need("deviceSignPub"),
 				encPub: try need("deviceEncPub"),
+				pqPub: b.str("devicePqPub"),
+				createdAtMs: b.raw["createdAtMs"]?.int,
 				enrolledByDeviceId: e.signerKind == .device ? e.signerId : nil, enrolledAtHash: hash)
 			state.members.update(userId) {
 				$0.pendingDevices[d.deviceId] = d
 				$0.hasEverHadDevice = true
+			}
+		case "set-device-pq":
+			let userId = try need("userId")
+			let deviceId = try need("deviceId")
+			let pqPub = try need("devicePqPub")
+			state.members.update(userId) {
+				$0.devices.update(deviceId) { $0.pqPub = pqPub }
 			}
 		case "prove-device":
 			let userId = try need("userId")
@@ -418,7 +481,7 @@ public enum AuthLog {
 			&& c.encPub == entry.body.str("userEncPub")
 	}
 
-	static let knownTypes: Set<String> = ["genesis", "add-user", "add-device", "prove-device", "remove-device", "remove-user"]
+	static let knownTypes: Set<String> = ["genesis", "add-user", "add-device", "prove-device", "remove-device", "remove-user", "set-device-pq"]
 
 	// Which of `candidates` are worth persisting. Only entries replay actually applied
 	// (validly signed AND authorized), plus entries of a type this version does not know
@@ -430,6 +493,7 @@ public enum AuthLog {
 	public static func admissible(_ candidates: [LogEntry], existing: [LogEntry], expectedVaultId: String?) -> [LogEntry] {
 		guard !candidates.isEmpty, let m = try? replay(existing + candidates, expectedVaultId: expectedVaultId) else { return [] }
 		return candidates.filter { e in
+			guard e.body.wellFormed else { return false }
 			let h = entryHash(e)
 			if m.appliedHashes.contains(h) { return true }
 			guard let t = e.body.type, !knownTypes.contains(t) else { return false }
