@@ -1,4 +1,4 @@
-#if !os(Windows)  // macOS + Linux only (see Package.swift)
+#if !os(Windows) && !os(iOS)  // macOS + Linux only: it spawns the agent (see Package.swift)
 import Foundation
 import VaultCore
 import VaultNet

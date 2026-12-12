@@ -113,6 +113,11 @@ func netUnsupported(_ what: String) -> VaultError {
 	VaultError.invalidArgument("vault \(what) is not supported on Windows yet (needs the networking layer)")
 }
 
+// iOS apps cannot spawn child processes, so the commands that launch one stay off there.
+func spawnUnsupported(_ what: String) -> VaultError {
+	VaultError.invalidArgument("vault \(what) is not supported on iOS (it launches a child process)")
+}
+
 // Commands beyond the item basics. Returns nil when `command` is not one of them.
 func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async throws -> Int32? {
 	switch command {
@@ -475,7 +480,7 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			throw VaultError.invalidArgument("usage: vault keystore (status | enable | disable)")
 		}
 
-	#if !os(Windows)
+	#if !os(Windows) && !os(iOS)
 	case "proxy":
 		let files = a.all("config")
 		guard !files.isEmpty else {
@@ -486,6 +491,8 @@ func runExtended(_ command: String, _ a: ParsedArgs, _ rest: [String]) async thr
 			status = try await runProxy(e, a, files, rest)
 		}
 		return status
+	#elseif os(iOS)
+	case "proxy": throw spawnUnsupported(command)
 	#else
 	case "proxy": throw netUnsupported(command)
 	#endif

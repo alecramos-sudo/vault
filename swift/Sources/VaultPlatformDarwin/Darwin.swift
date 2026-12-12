@@ -44,10 +44,15 @@
 		public func put(id: String, secret: Data) async throws {
 			let value = Data(secret.base64EncodedString().utf8)
 			var attrs = query(id)
-			let update = [kSecValueData as String: value]
+			var update: [String: Any] = [kSecValueData as String: value]
+			#if os(iOS)
+				// iOS keychain items otherwise ride encrypted backups to other devices; the
+				// unlock key belongs to this device only.
+				update[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+			#endif
 			var status = SecItemUpdate(attrs as CFDictionary, update as CFDictionary)
 			if status == errSecItemNotFound {
-				attrs[kSecValueData as String] = value
+				attrs.merge(update) { $1 }
 				status = SecItemAdd(attrs as CFDictionary, nil)
 			}
 			guard status == errSecSuccess else {
@@ -107,6 +112,31 @@
 			let shared = try agree(try P256.KeyAgreement.PublicKey(rawRepresentation: ephPub))
 			return try AES.GCM.open(try AES.GCM.SealedBox(combined: blob.dropFirst(64)), using: key(shared, ephemeralPub: ephPub))
 		}
+	}
+
+	// One user-presence check per app session. An app that has just verified the user
+	// (Face ID at unlock) hands its evaluated context here, so the unseal each in-process
+	// command runs reuses it instead of prompting again; `end()` invalidates it on lock.
+	// With no session (the CLI, or a locked app) every unseal prompts, as before.
+	public enum SecureEnclaveSession {
+		private static let lock = NSLock()
+		nonisolated(unsafe) private static var shared: LAContext?
+
+		public static func begin(_ context: LAContext) {
+			lock.withLock {
+				shared?.invalidate()
+				shared = context
+			}
+		}
+
+		public static func end() {
+			lock.withLock {
+				shared?.invalidate()
+				shared = nil
+			}
+		}
+
+		static var context: LAContext? { lock.withLock { shared } }
 	}
 
 	public struct SecureEnclaveKeyStore: PlatformKeyStore {
@@ -174,8 +204,8 @@
 		// surfaces its precise "cannot unlock" error.
 		public func get(id: String) async throws -> Data? {
 			guard let blob = try? Data(contentsOf: try blobURL(id)) else { return nil }
-			let ctx = LAContext()
-			ctx.localizedReason = "Unlock your vault"
+			let ctx = SecureEnclaveSession.context ?? LAContext()
+			if ctx.localizedReason.isEmpty { ctx.localizedReason = "Unlock your vault" }
 			guard let k = try? deviceKey(create: false, context: ctx) else { return nil }
 			return try? SecureEnclaveSeal.open(blob) { try k.sharedSecretFromKeyAgreement(with: $0) }
 		}

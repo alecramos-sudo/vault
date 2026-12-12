@@ -5,10 +5,14 @@
 
 import PackageDescription
 
-let unixOnly = TargetDependencyCondition.when(platforms: [.macOS, .linux])
+// The iPhone app (../ios) links VaultCommands in-process like the Mac app, so the Darwin
+// pieces build for iOS too.
+let unixOnly = TargetDependencyCondition.when(platforms: [.macOS, .iOS, .linux])
+let darwin = TargetDependencyCondition.when(platforms: [.macOS, .iOS])
 
 // Apple SDKs ship sqlite3. pkg-config on a Mac with Homebrew's sqlite links that library
-// instead, so a shipped app would load a dylib only the build Mac has; only Linux asks pkg-config.
+// instead, so a shipped app would load a dylib only the build Mac has, and the iOS link fails on
+// that macOS-only library; only Linux asks pkg-config.
 #if os(Linux)
 	let sqlitePkgConfig: String? = "sqlite3"
 #else
@@ -17,10 +21,12 @@ let unixOnly = TargetDependencyCondition.when(platforms: [.macOS, .linux])
 
 let package = Package(
 	name: "vault",
-	platforms: [.macOS(.v26)],
+	platforms: [.macOS(.v26), .iOS(.v26)],
 	products: [
 		.library(name: "VaultCore", targets: ["VaultCore"]),
 		.library(name: "VaultCommands", targets: ["VaultCommands"]),
+		// The iPhone app shares one verified Face ID context across in-process commands.
+		.library(name: "VaultPlatformDarwin", targets: ["VaultPlatformDarwin"]),
 		.executable(name: "vault", targets: ["VaultCLI"]),
 	],
 	dependencies: [
@@ -52,7 +58,7 @@ let package = Package(
 		.target(
 			name: "VaultCore",
 			dependencies: [
-				.target(name: "CSQLite", condition: .when(platforms: [.macOS, .linux])),
+				.target(name: "CSQLite", condition: unixOnly),
 				.target(name: "CSQLiteBundled", condition: .when(platforms: [.windows])),
 				.product(name: "Crypto", package: "swift-crypto"),
 				.product(name: "CryptoExtras", package: "swift-crypto"),
@@ -95,7 +101,7 @@ let package = Package(
 			dependencies: [
 				"VaultCore",
 				"VaultNet",
-				.target(name: "VaultPlatformDarwin", condition: .when(platforms: [.macOS])),
+				.target(name: "VaultPlatformDarwin", condition: darwin),
 				.target(name: "VaultPlatformLinux", condition: .when(platforms: [.linux])),
 				.target(name: "VaultPlatformWindows", condition: .when(platforms: [.windows])),
 			]
@@ -108,7 +114,7 @@ let package = Package(
 			name: "VaultCoreTests",
 			dependencies: [
 				"VaultCore", "VaultNet", "VaultCommands",
-				.target(name: "VaultPlatformDarwin", condition: .when(platforms: [.macOS])),
+				.target(name: "VaultPlatformDarwin", condition: darwin),
 			]
 		),
 	]

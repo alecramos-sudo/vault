@@ -12,6 +12,7 @@ and metadata privacy, never integrity or confidentiality.
 swift/      the whole local stack (Swift 6): VaultCore engine, `vault` CLI, relay + peer
             servers, credential-injecting proxy, per-OS platform modules — see swift/README.md
 macos/      Vault.app (SwiftUI, links the engine in-process)
+ios/        Vault for iPhone (SwiftUI, iOS 26+, links the same engine in-process)
 windows/    the Windows Hello helper (C#)
 worker/     the Cloudflare Worker + Durable Object relay (TypeScript): src/ (worker, shared
             handler, Access JWT verification, core/ auth log + sync protocol + rotation),
@@ -32,6 +33,7 @@ protocol/   frozen golden vectors the Swift tests check
 | Relays                       | self-hosted `vault relay` (Swift) behind Cloudflare Tunnel + Access, or the serverless Worker + Durable Object; both gated by service tokens and Access JWT verification                   |
 | Key stores (second factor)   | macOS Secure Enclave (Touch ID) and Keychain, Windows Hello and DPAPI, Linux `systemd-creds` and the opt-in `tpm2-tools` TPM tier                                                          |
 | macOS app                    | `Vault.app` links the engine directly (no subprocess), QR enrollment and sharing, Secure Keyboard Entry                                                                                    |
+| iPhone app                   | `ios/`: the same in-process engine; Face ID via the Secure Enclave tier, QR pairing, TOTP, lock on background and idle                                                                     |
 
 ## Crypto
 

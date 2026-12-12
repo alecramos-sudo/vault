@@ -23,5 +23,8 @@ swift/.swiftpm
 ## Golden vector fixtures are checked in
 !protocol/vectors/store/*.db
 macos/vault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+ios/vault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+ios/build/
+ios/VaultRelease.xcodeproj/
 macos/VaultMacSupport/.swiftpm/
 macos/VaultMacSupport/.build/

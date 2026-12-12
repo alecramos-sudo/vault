@@ -7,7 +7,8 @@ public enum VaultPaths {
 		if let o = env["VAULT_HOME"], !o.isEmpty { return o }
 		if let x = env["XDG_CONFIG_HOME"], !x.isEmpty { return (x as NSString).appendingPathComponent("vault") }
 		let home = NSHomeDirectory()
-		#if os(macOS)
+		#if os(macOS) || os(iOS)
+			// On iOS the home directory is the app's own container.
 			return home + "/Library/Application Support/vault"
 		#elseif os(Windows)
 			return ((env["APPDATA"] ?? home + "\\AppData\\Roaming") as NSString).appendingPathComponent("vault")
