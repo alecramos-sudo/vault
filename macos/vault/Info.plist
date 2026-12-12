@@ -3,21 +3,21 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>chr33s.dev.vault</string>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleName</key>
 	<string>Vault</string>
 	<key>CFBundleDisplayName</key>
 	<string>Vault</string>
 	<key>CFBundleExecutable</key>
-	<string>vault</string>
+	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>LSUIElement</key>
@@ -26,5 +26,17 @@
 	<string>public.app-category.utilities</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Vault scans device-enrollment QR codes (Token A / Token B) with the camera.</string>
+	<key>SUFeedURL</key>
+	<string>https://alecramos-sudo.github.io/vault-releases/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>uIKeR8dQRCT0JYqhBCS9IBjVMKNvEUQae8aF6RR9aPA=</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
 </dict>
 </plist>

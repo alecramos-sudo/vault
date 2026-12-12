@@ -141,13 +141,7 @@ public enum RelayClient {
 	// A compromised relay must not OOM a syncing client with an unbounded body.
 	public static let maxResponseBytes = 64 * 1024 * 1024
 
-	static func post(_ url: URL, _ body: JSONValue, auth: RelayAuth, timeout: TimeInterval?, maxBytes: Int = maxResponseBytes) async throws -> JSONValue {
-		var req = URLRequest(url: url)
-		req.httpMethod = "POST"
-		req.setValue("application/json", forHTTPHeaderField: "content-type")
-		for (k, v) in auth.headers { req.setValue(v, forHTTPHeaderField: k) }
-		req.httpBody = body.serialized()
-		if let timeout { req.timeoutInterval = timeout }
+	static func request(_ req: URLRequest, maxBytes: Int = maxResponseBytes) async throws -> JSONValue {
 		let fetch = CappedFetch(cap: maxBytes)
 		let failure = await RelayTransport.shared.run(req, into: fetch)
 		if fetch.exceeded { throw RelayError(description: "relay response exceeded \(maxBytes) bytes") }
@@ -159,6 +153,33 @@ public enum RelayClient {
 		guard let j = try? JSONValue.parse(fetch.data.isEmpty ? Data("{}".utf8) : fetch.data) else { throw RelayError(description: "relay returned malformed JSON") }
 		return j
 	}
+
+	static func post(_ url: URL, _ body: JSONValue, auth: RelayAuth, timeout: TimeInterval?, maxBytes: Int = maxResponseBytes) async throws -> JSONValue {
+		var req = URLRequest(url: url)
+		req.httpMethod = "POST"
+		req.setValue("application/json", forHTTPHeaderField: "content-type")
+		for (k, v) in auth.headers { req.setValue(v, forHTTPHeaderField: k) }
+		req.httpBody = body.serialized()
+		if let timeout { req.timeoutInterval = timeout }
+		return try await request(req, maxBytes: maxBytes)
+	}
+
+	public static func health(url relayURL: String, auth: RelayAuth = RelayAuth(), timeout: TimeInterval? = nil) async throws -> RelayCapabilitiesCache {
+		var base = relayURL
+		while base.hasSuffix("/") { base.removeLast() }
+		guard let healthURL = URL(string: base + "/health"), ["http", "https"].contains(healthURL.scheme) else {
+			throw VaultError.invalidArgument("invalid relay URL: \(relayURL)")
+		}
+		var req = URLRequest(url: healthURL)
+		req.httpMethod = "GET"
+		for (k, v) in auth.headers { req.setValue(v, forHTTPHeaderField: k) }
+		if let timeout { req.timeoutInterval = timeout }
+		let j = try await request(req, maxBytes: 64 * 1024)
+		guard j["ok"] == .bool(true) else { throw RelayError(description: "relay /health returned ok != true") }
+		let version = j["protocolVersion"]?.int.map(Int.init) ?? 1
+		let caps = j["capabilities"]?.array?.compactMap(\.string) ?? []
+		return RelayCapabilitiesCache(url: base, protocolVersion: version, capabilities: caps, observedAtMs: HLCCodec.nowMillis())
+	}
 }
 
 extension VaultEngine {
@@ -167,6 +188,14 @@ extension VaultEngine {
 	}
 
 	public func savedRelay() throws -> RelayInfo? { try Self.savedRelay(store) }
+
+	public static func cachedRelayCapabilities(_ store: Store) throws -> RelayCapabilitiesCache? {
+		try store.meta("relayCapabilities").flatMap { try? JSONValue.parse($0) }.flatMap { RelayCapabilitiesCache(json: $0) }
+	}
+
+	public func cachedRelayCapabilities() throws -> RelayCapabilitiesCache? {
+		try Self.cachedRelayCapabilities(store)
+	}
 
 	// Relays keep the first grant per (principal, keyVersion), so a filled slot is
 	// "held" whatever its contents.
@@ -189,6 +218,13 @@ extension VaultEngine {
 		guard let resp = SyncResponse(json: try await RelayClient.post(syncURL, reqBody, auth: auth, timeout: timeout)) else {
 			throw RelayError(description: "relay returned a malformed sync response")
 		}
+		// Cache the relay's last observed protocol version & capabilities (absent fields = v1).
+		let cachedCaps = RelayCapabilitiesCache(
+			url: base,
+			protocolVersion: resp.relayProtocolVersion ?? 1,
+			capabilities: resp.relayCapabilities ?? [],
+			observedAtMs: HLCCodec.nowMillis())
+		try store.setMeta("relayCapabilities", cachedCaps.json.stringify())
 
 		// Membership first: a device's first ops arrive in the same round as the
 		// add-device entry that authorizes them.

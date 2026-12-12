@@ -39,6 +39,8 @@ export type SyncResponse = {
 	// so the caller pushes only those.
 	lacksAuth: string[];
 	lacksRotations: string[];
+	relayProtocolVersion?: number;
+	relayCapabilities?: string[];
 };
 export type PushRequest = {
 	teamId: string;

@@ -7,10 +7,10 @@ import Foundation
 extension VaultEngine {
 	// MARK: - SAS
 
+	public static let sasV2Domain = Data("credvault/sas/v2".utf8)
+
 	// 6-digit short authentication string over (enroller signing key, new device
-	// signing key). The receiving side derives the enroller's key from the signed
-	// log entry that admitted it, so a match proves the entry was signed by the
-	// device the user is looking at.
+	// signing key). Legacy v1 pairing code.
 	static func sas(_ a: Data, _ b: Data) -> String {
 		let h = VaultCrypto.sha256(a + b)
 		let n = (UInt32(h[0]) << 24 | UInt32(h[1]) << 16 | UInt32(h[2]) << 8 | UInt32(h[3])) % 1_000_000
@@ -18,8 +18,63 @@ extension VaultEngine {
 		return String(repeating: "0", count: 6 - s.count) + s
 	}
 
+	// v2 pairing code binding all three new-device public keys (sign, enc, pq)
+	// plus the enroller's signing key so stripping or swapping encPub/pqPub breaks the match.
+	public static func sasV2(
+		enrollerSignPub: Data, newDeviceSignPub: Data, newDeviceEncPub: Data, newDevicePqPub: Data?
+	) -> String {
+		let pq = newDevicePqPub ?? Data()
+		var input = Data()
+		input.reserveCapacity(
+			sasV2Domain.count + 4 + enrollerSignPub.count + 4 + newDeviceSignPub.count
+				+ 4 + newDeviceEncPub.count + 4 + pq.count)
+		input.append(sasV2Domain)
+		input.appendLengthPrefixed(enrollerSignPub)
+		input.appendLengthPrefixed(newDeviceSignPub)
+		input.appendLengthPrefixed(newDeviceEncPub)
+		input.appendLengthPrefixed(pq)
+		let h = VaultCrypto.sha256(input)
+		let n = (UInt32(h[0]) << 24 | UInt32(h[1]) << 16 | UInt32(h[2]) << 8 | UInt32(h[3])) % 1_000_000
+		let s = String(n)
+		return String(repeating: "0", count: 6 - s.count) + s
+	}
+
 	public func enrollmentSas(newDeviceSignPub: String) -> String {
 		Self.sas(pub.deviceSign, Data(base64: newDeviceSignPub))
+	}
+
+	public func enrollmentSas(for token: TokenA) -> String {
+		if let pqPub = token.pqPub {
+			return Self.sasV2(
+				enrollerSignPub: pub.deviceSign, newDeviceSignPub: Data(base64: token.signPub),
+				newDeviceEncPub: Data(base64: token.encPub), newDevicePqPub: Data(base64: pqPub))
+		}
+		return Self.sas(pub.deviceSign, Data(base64: token.signPub))
+	}
+
+	public func enrollmentSas(for invite: InviteToken) -> String {
+		if let pqPub = invite.devicePqPub {
+			return Self.sasV2(
+				enrollerSignPub: pub.deviceSign, newDeviceSignPub: Data(base64: invite.deviceSignPub),
+				newDeviceEncPub: Data(base64: invite.deviceEncPub), newDevicePqPub: Data(base64: pqPub))
+		}
+		return Self.sas(pub.deviceSign, Data(base64: invite.deviceSignPub))
+	}
+
+	static func validateIncomingTokenA(_ a: TokenA) throws {
+		if a.pqPub != nil || a.sig != nil {
+			guard a.pqPub != nil else { throw VaultError.notAuthorized("TokenA carries a signature without a PQ public key") }
+			guard a.sig != nil else { throw VaultError.notAuthorized("v2 TokenA is missing its self-signature") }
+			guard a.verifySelfSignature() else { throw VaultError.notAuthorized("TokenA self-signature verification failed") }
+		}
+	}
+
+	static func validateIncomingInvite(_ invite: InviteToken) throws {
+		if invite.devicePqPub != nil || invite.sig != nil {
+			guard invite.devicePqPub != nil else { throw VaultError.notAuthorized("InviteToken carries a signature without a PQ public key") }
+			guard invite.sig != nil else { throw VaultError.notAuthorized("v2 InviteToken is missing its self-signature") }
+			guard invite.verifySelfSignature() else { throw VaultError.notAuthorized("InviteToken self-signature verification failed") }
+		}
 	}
 
 	static func persistRelay(_ store: Store, _ relay: RelayInfo?) throws {
@@ -50,9 +105,16 @@ extension VaultEngine {
 		let derived = try PasswordKDF.deriveKeys(password: password, params: params)
 		let sign = VaultCrypto.generateEd25519()
 		let enc = VaultCrypto.generateX25519()
+		let pq = try VaultCrypto.generateXWing()
+		var pqPriv = pq.privateKey
+		defer { SecureBytes.wipe(&pqPriv) }
 		let deviceId = AuthLog.deviceId(ofSignPub: sign.publicKey.base64)
+		var pendingPlain = privJSON([
+			("deviceSign", sign.privateKey), ("deviceEnc", enc.privateKey), ("devicePq", pqPriv),
+		])
+		defer { SecureBytes.wipe(&pendingPlain) }
 		let blob = try derived.accountKey.withData {
-			try VaultCrypto.aeadEncrypt(key: $0, plaintext: privJSON([("deviceSign", sign.privateKey), ("deviceEnc", enc.privateKey)]))
+			try VaultCrypto.aeadEncrypt(key: $0, plaintext: pendingPlain)
 		}
 		try store.transaction {
 			try store.setMeta("pending", "1")
@@ -60,14 +122,17 @@ extension VaultEngine {
 			try store.setMeta("kdfParams", params.json.stringify())
 			try store.setMeta("deviceSignPub", sign.publicKey.base64)
 			try store.setMeta("deviceEncPub", enc.publicKey.base64)
+			try store.setMeta("devicePqPub", pq.publicKey.base64)
 			try store.setMeta("pendingPriv", VaultCrypto.encodeBox(blob).json.stringify())
 		}
-		return TokenA(deviceId: deviceId, signPub: sign.publicKey.base64, encPub: enc.publicKey.base64)
+		return try TokenA.signed(
+			signPub: sign.publicKey, encPub: enc.publicKey, pqPub: pq.publicKey, signPriv: sign.privateKey)
 	}
 
 	// `device-add` on an authorized device: sign add-device, seal every vault key and
 	// the user identity keys to the new device, build Token B.
 	public func deviceAdd(_ a: TokenA, relay: RelayInfo? = nil) throws -> TokenB {
+		try Self.validateIncomingTokenA(a)
 		let newEncPub = Data(base64: a.encPub)
 		let m = try AuthLog.replay(try store.authLog(), expectedVaultId: vaultId)
 		guard let me = AuthLog.activeDeviceMember(m, deviceId), me.userId == userId else {
@@ -76,7 +141,10 @@ extension VaultEngine {
 		let chain = try store.authLog()
 		try store.appendAuthEntry(
 			try Self.signedEntry(
-				chain, .addDevice(userId: userId, deviceId: a.deviceId, deviceSignPub: a.signPub, deviceEncPub: a.encPub),
+				chain,
+				.addDevice(
+					userId: userId, deviceId: a.deviceId, deviceSignPub: a.signPub,
+					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: AuthLog.validCreatedAtMs(clock.currentMillis())),
 				signerId: deviceId, kind: .device, priv: priv.deviceSign))
 
 		var grants = OrderedMap<String, SealedGrant>()
@@ -96,15 +164,24 @@ extension VaultEngine {
 	}
 
 	// `device-confirm` on the new device. Returns the SAS for mutual verification.
+	// Note: enrolling a PQ device requires an upgraded (v2) authorizing device running `device-add`;
+	// a legacy authorizer strips `pqPub` from `add-device` and will be rejected here.
 	public static func deviceConfirm(store: Store, password: Data, token: TokenB, keystore: PlatformKeyStore? = nil) async throws -> String {
 		guard try store.meta("pending") == "1" else { throw VaultError.invalidArgument("run `vault auth` first on this device") }
 		guard let kj = try? JSONValue.parse(try requireMeta(store, "kdfParams")) else { throw VaultError.corrupt("kdfParams") }
 		let derived = try PasswordKDF.deriveKeys(password: password, params: try KdfParams(json: kj))
 		let deviceId = try requireMeta(store, "deviceId")
-		let deviceEncPub = Data(base64: try requireMeta(store, "deviceEncPub"))
+		let deviceEncPubB64 = try requireMeta(store, "deviceEncPub")
+		let deviceEncPub = Data(base64: deviceEncPubB64)
 		let deviceSignPubB64 = try requireMeta(store, "deviceSignPub")
+		let localPqPubB64 = try store.meta("devicePqPub")
 
-		var deviceSign = Data(), deviceEnc = Data()
+		var deviceSign = Data(), deviceEnc = Data(), devicePq = Data()
+		defer {
+			SecureBytes.wipe(&deviceSign)
+			SecureBytes.wipe(&deviceEnc)
+			SecureBytes.wipe(&devicePq)
+		}
 		do {
 			guard let bj = try? JSONValue.parse(try requireMeta(store, "pendingPriv")), let box = EncodedBox(json: bj) else { throw VaultError.corrupt("pendingPriv") }
 			var pt = try derived.accountKey.withData { try VaultCrypto.aeadDecrypt(key: $0, box: VaultCrypto.decodeBox(box)) }
@@ -112,27 +189,72 @@ extension VaultEngine {
 			let o = try JSONValue.parse(pt)
 			deviceSign = Data(base64: o["deviceSign"]?.string ?? "")
 			deviceEnc = Data(base64: o["deviceEnc"]?.string ?? "")
+			if let pqField = o["devicePq"] {
+				guard let pqB64 = pqField.string else { throw VaultError.corrupt("pendingPriv") }
+				devicePq = Data(base64: pqB64)
+				guard devicePq.count == VaultCrypto.xWingPrivateKeySize, devicePq.base64 == pqB64,
+					let derivedPqPub = try? VaultCrypto.xWingPublicKey(fromIntegrityChecked: devicePq)
+				else { throw VaultError.corrupt("pendingPriv") }
+				guard let localPqPubB64 else {
+					throw VaultError.corrupt("missing devicePqPub")
+				}
+				guard localPqPubB64 == derivedPqPub.base64 else {
+					throw VaultError.corrupt("devicePqPub")
+				}
+			} else if localPqPubB64 != nil {
+				throw VaultError.corrupt("missing devicePq in pendingPriv")
+			}
+		} catch let err as VaultError {
+			throw err
 		} catch { throw VaultError.incorrectPassphrase }
-		defer {
-			SecureBytes.wipe(&deviceSign)
-			SecureBytes.wipe(&deviceEnc)
-		}
 
 		let m = try AuthLog.replay(token.authLog, expectedVaultId: token.vaultId)
 		guard m.vaultId == token.vaultId else { throw VaultError.corrupt("auth log vault does not match the enrollment token") }
-		guard let owner = m.members[token.userId], owner.active, let enrolled = owner.pendingDevices[deviceId], enrolled.signPub == deviceSignPubB64 else {
+		// Assert all three keys in the auth log match this device's local keys so a MITM
+		// stripping pqPub or swapping encPub/pqPub on the pairing channel is hard-rejected.
+		guard let owner = m.members[token.userId], owner.active, let enrolled = owner.pendingDevices[deviceId],
+			enrolled.signPub == deviceSignPubB64, enrolled.encPub == deviceEncPubB64
+		else {
 			throw VaultError.notAuthorized("auth log does not authorize this device")
+		}
+		if enrolled.pqPub != localPqPubB64 {
+			if localPqPubB64 != nil && enrolled.pqPub == nil {
+				throw VaultError.notAuthorized(
+					"auth log is missing this device's PQ public key; upgrade the authorizing device before running device-add (or check for a stripped pairing token)")
+			}
+			throw VaultError.notAuthorized("auth log device PQ public key does not match this device")
 		}
 		// Derive the SAS ourselves; echoing a token-supplied string would let a forged
 		// Token B pick it and defeat the comparison.
 		guard let enroller = enrolled.enrolledByDeviceId, let enrollerKey = m.deviceKeys[enroller] else {
 			throw VaultError.notAuthorized("auth log does not name the enrolling device")
 		}
-		let sas = Self.sas(enrollerKey, Data(base64: deviceSignPubB64))
+		let sas: String
+		if let localPqPubB64 {
+			sas = Self.sasV2(
+				enrollerSignPub: enrollerKey, newDeviceSignPub: Data(base64: deviceSignPubB64),
+				newDeviceEncPub: deviceEncPub, newDevicePqPub: Data(base64: localPqPubB64))
+		} else {
+			sas = Self.sas(enrollerKey, Data(base64: deviceSignPubB64))
+		}
 
-		guard let userPrivBox = token.userPriv.sealedBox else { throw VaultCryptoError.invalidEnvelope }
-		let up = try JSONValue.parse(try SealedBoxes.unseal(userPrivBox, priv: deviceEnc, pub: deviceEncPub))
-		let userSign = Data(base64: up["userSign"]?.string ?? ""), userEnc = Data(base64: up["userEnc"]?.string ?? "")
+		var userPrivPlain: Data
+		switch token.userPriv {
+		case .v1:
+			guard let userPrivBox = token.userPriv.sealedBox else { throw VaultCryptoError.invalidEnvelope }
+			userPrivPlain = try SealedBoxes.unseal(userPrivBox, priv: deviceEnc, pub: deviceEncPub)
+		case .v2:
+			guard let env = token.userPriv.v2Envelope, !devicePq.isEmpty else { throw VaultCryptoError.invalidEnvelope }
+			let ctx = SealContext(purpose: .userPriv, vaultId: token.vaultId, recipientId: deviceId, epoch: 0)
+			userPrivPlain = try SealedBoxes.unsealV2(env, priv: devicePq, context: ctx)
+		}
+		defer { SecureBytes.wipe(&userPrivPlain) }
+		let up = try JSONValue.parse(userPrivPlain)
+		var userSign = Data(base64: up["userSign"]?.string ?? ""), userEnc = Data(base64: up["userEnc"]?.string ?? "")
+		defer {
+			SecureBytes.wipe(&userSign)
+			SecureBytes.wipe(&userEnc)
+		}
 
 		let proof = try proveDevice(token.authLog, userId: token.userId, deviceId: deviceId, signPriv: SecureBytes(deviceSign))
 		guard AuthLog.activeDeviceMember(try AuthLog.replay(token.authLog + [proof], expectedVaultId: token.vaultId), deviceId) != nil else {
@@ -140,9 +262,11 @@ extension VaultEngine {
 		}
 
 		let (wrap, wm) = try await createWrapKey(derived.accountKey, keystore: keystore)
-		let enc = try wrap.withData {
-			try sealPriv([("userSign", userSign), ("userEnc", userEnc), ("deviceSign", deviceSign), ("deviceEnc", deviceEnc)], under: $0)
-		}
+		var pairs: [(String, Data)] = [
+			("userSign", userSign), ("userEnc", userEnc), ("deviceSign", deviceSign), ("deviceEnc", deviceEnc),
+		]
+		if !devicePq.isEmpty { pairs.append(("devicePq", devicePq)) }
+		let enc = try wrap.withData { try sealPriv(pairs, under: $0) }
 		try store.transaction {
 			try store.setMeta("vaultId", token.vaultId)
 			try store.setMeta("userId", token.userId)
@@ -173,16 +297,27 @@ extension VaultEngine {
 	// MARK: - cross-user sharing
 
 	// `invite` on the joining person's device: fresh user identity + first device.
+	// Prerequisite: the vault admin running `share` must be upgraded to a PQ-capable (v2)
+	// client before exchanging this invite, so both sides derive the v2 SAS over all three
+	// device public keys (an unupgraded v1 admin computes a v1 SAS that will not match).
 	public static func inviteInit(store: Store, password: Data, kdf: KdfParams? = nil) throws -> InviteToken {
 		guard try !isInitialized(store) else { throw VaultError.invalidArgument("vault already initialized on this device") }
 		let params = kdf ?? .defaultParams()
 		let derived = try PasswordKDF.deriveKeys(password: password, params: params)
 		let us = VaultCrypto.generateEd25519(), ue = VaultCrypto.generateX25519()
 		let ds = VaultCrypto.generateEd25519(), de = VaultCrypto.generateX25519()
+		let dpq = try VaultCrypto.generateXWing()
+		var dpqPriv = dpq.privateKey
+		defer { SecureBytes.wipe(&dpqPriv) }
 		let userId = AuthLog.deviceId(ofSignPub: us.publicKey.base64)
 		let deviceId = AuthLog.deviceId(ofSignPub: ds.publicKey.base64)
 		let sealed = try derived.accountKey.withData {
-			try sealPriv([("userSign", us.privateKey), ("userEnc", ue.privateKey), ("deviceSign", ds.privateKey), ("deviceEnc", de.privateKey)], under: $0)
+			try sealPriv(
+				[
+					("userSign", us.privateKey), ("userEnc", ue.privateKey),
+					("deviceSign", ds.privateKey), ("deviceEnc", de.privateKey),
+					("devicePq", dpqPriv),
+				], under: $0)
 		}
 		try store.transaction {
 			try store.setMeta("pending", "invite")
@@ -193,16 +328,19 @@ extension VaultEngine {
 			try store.setMeta("userEncPub", ue.publicKey.base64)
 			try store.setMeta("deviceSignPub", ds.publicKey.base64)
 			try store.setMeta("deviceEncPub", de.publicKey.base64)
+			try store.setMeta("devicePqPub", dpq.publicKey.base64)
 			try store.setMeta("pendingInvitePriv", sealed)
 		}
-		return InviteToken(
-			userId: userId, userSignPub: us.publicKey.base64, userEncPub: ue.publicKey.base64, deviceId: deviceId,
-			deviceSignPub: ds.publicKey.base64, deviceEncPub: de.publicKey.base64)
+		return try InviteToken.signed(
+			userSignPub: us.publicKey, userEncPub: ue.publicKey,
+			deviceSignPub: ds.publicKey, deviceEncPub: de.publicKey,
+			devicePqPub: dpq.publicKey, deviceSignPriv: ds.privateKey)
 	}
 
 	// `share` on an admin device: append a signed add-user, seal every epoch key to
 	// the joiner's device, build the Join Token.
 	public func shareVault(_ invite: InviteToken, role: Role = .member, relay: RelayInfo? = nil) throws -> JoinToken {
+		try Self.validateIncomingInvite(invite)
 		let m = try AuthLog.replay(try store.authLog(), expectedVaultId: vaultId)
 		guard Self.isAdminDevice(m, deviceId) else { throw VaultError.notAuthorized("only admins may share a vault") }
 		guard role == .member || role == .admin else {
@@ -223,7 +361,12 @@ extension VaultEngine {
 
 	// `join` on the joiner's device: validate, append the joiner's own add-device +
 	// proof, persist identity. Returns (userId, SAS).
-	public static func joinConfirm(store: Store, password: Data, token: JoinToken, keystore: PlatformKeyStore? = nil) async throws -> (userId: String, sas: String) {
+	// Prerequisite: for PQ invites (`devicePqPub` present), the admin must have run a v2
+	// PQ-capable `share` so both sides compute `sasV2`. Never fall back to v1 SAS here.
+	public static func joinConfirm(
+		store: Store, password: Data, token: JoinToken, keystore: PlatformKeyStore? = nil,
+		now: @escaping @Sendable () -> Int64 = { HLCCodec.nowMillis() }
+	) async throws -> (userId: String, sas: String) {
 		guard try store.meta("pending") == "invite" else { throw VaultError.invalidArgument("run `vault invite` first on this device") }
 		guard let kj = try? JSONValue.parse(try requireMeta(store, "kdfParams")) else { throw VaultError.corrupt("kdfParams") }
 		let derived = try PasswordKDF.deriveKeys(password: password, params: try KdfParams(json: kj))
@@ -231,11 +374,21 @@ extension VaultEngine {
 		let deviceId = try requireMeta(store, "deviceId")
 		let deviceSignPub = try requireMeta(store, "deviceSignPub")
 		let deviceEncPub = try requireMeta(store, "deviceEncPub")
+		let localPqPubB64 = try store.meta("devicePqPub")
 
 		let priv: PrivKeys
 		do {
 			priv = try derived.accountKey.withData { try openPriv(try requireMeta(store, "pendingInvitePriv"), key: $0) }
+		} catch let err as VaultError {
+			throw err
 		} catch { throw VaultError.incorrectPassphrase }
+		if let pqPriv = priv.devicePq {
+			let derivedPub = try pqPriv.withData { try VaultCrypto.xWingPublicKey(fromIntegrityChecked: $0) }
+			guard let localPqPubB64 else { throw VaultError.corrupt("missing devicePqPub") }
+			guard localPqPubB64 == derivedPub.base64 else { throw VaultError.corrupt("devicePqPub") }
+		} else if localPqPubB64 != nil {
+			throw VaultError.corrupt("missing devicePq in pendingInvitePriv")
+		}
 
 		let m = try AuthLog.replay(token.authLog, expectedVaultId: token.vaultId)
 		guard m.vaultId == token.vaultId else { throw VaultError.corrupt("auth log vault does not match the join token") }
@@ -245,10 +398,20 @@ extension VaultEngine {
 		guard let adder = me.addedByDeviceId, let adderKey = m.deviceKeys[adder] else {
 			throw VaultError.notAuthorized("auth log does not name the admin device that added you")
 		}
-		let sas = Self.sas(adderKey, Data(base64: deviceSignPub))
+		let sas: String
+		if let localPqPubB64 {
+			sas = Self.sasV2(
+				enrollerSignPub: adderKey, newDeviceSignPub: Data(base64: deviceSignPub),
+				newDeviceEncPub: Data(base64: deviceEncPub), newDevicePqPub: Data(base64: localPqPubB64))
+		} else {
+			sas = Self.sas(adderKey, Data(base64: deviceSignPub))
+		}
 
 		let addDevice = try signedEntry(
-			token.authLog, .addDevice(userId: userId, deviceId: deviceId, deviceSignPub: deviceSignPub, deviceEncPub: deviceEncPub),
+			token.authLog,
+			.addDevice(
+				userId: userId, deviceId: deviceId, deviceSignPub: deviceSignPub,
+				deviceEncPub: deviceEncPub, devicePqPub: localPqPubB64, createdAtMs: AuthLog.validCreatedAtMs(now())),
 			signerId: userId, kind: .user, priv: priv.userSign)
 		let proof = try proveDevice(token.authLog + [addDevice], userId: userId, deviceId: deviceId, signPriv: priv.deviceSign)
 		// replay skips rather than throws on a rejected entry: check the outcome.
@@ -258,11 +421,7 @@ extension VaultEngine {
 		}
 
 		let (wrap, wm) = try await createWrapKey(derived.accountKey, keystore: keystore)
-		let enc = try wrap.withData {
-			try sealPriv(
-				[("userSign", priv.userSign.data), ("userEnc", priv.userEnc.data), ("deviceSign", priv.deviceSign.data), ("deviceEnc", priv.deviceEnc.data)],
-				under: $0)
-		}
+		let enc = try wrap.withData { try sealPriv(priv, under: $0) }
 		try store.transaction {
 			for e in token.authLog { try store.appendAuthEntry(e) }
 			try store.appendAuthEntry(addDevice)
@@ -341,6 +500,7 @@ extension VaultEngine {
 	// and the member's escrowed identity keys to the new device, and returns a
 	// Token B for `device-confirm`. The recovered keys never leave this process.
 	public func recoverDevice(_ target: String, orgPrivate: String, token a: TokenA, relay: RelayInfo? = nil) throws -> TokenB {
+		try Self.validateIncomingTokenA(a)
 		let m = try membership()
 		guard AuthLog.activeDeviceMember(m, deviceId)?.role == .owner else { throw VaultError.notAuthorized("only the owner may run recovery") }
 		guard let member = m.members[target], member.active else { throw VaultError.notFound("\(target) is not an active member") }
@@ -355,7 +515,10 @@ extension VaultEngine {
 		let newEncPub = Data(base64: a.encPub)
 		try store.appendAuthEntry(
 			try Self.signedEntry(
-				try store.authLog(), .addDevice(userId: target, deviceId: a.deviceId, deviceSignPub: a.signPub, deviceEncPub: a.encPub),
+				try store.authLog(),
+				.addDevice(
+					userId: target, deviceId: a.deviceId, deviceSignPub: a.signPub,
+					deviceEncPub: a.encPub, devicePqPub: a.pqPub, createdAtMs: AuthLog.validCreatedAtMs(clock.currentMillis())),
 				signerId: deviceId, kind: .device, priv: priv.deviceSign))
 		var grants = OrderedMap<String, SealedGrant>()
 		for (commit, key) in keys.sorted(by: { jsLess($0.key, $1.key) }) {
@@ -387,20 +550,24 @@ extension VaultEngine {
 		if enable, let k = keystore, !(await k.available()) { throw VaultError.keystoreUnavailable(k.name) }
 		guard let kj = try? JSONValue.parse(try requireMeta(store, "kdfParams")) else { throw VaultError.corrupt("kdfParams") }
 		let derived = try PasswordKDF.deriveKeys(password: password, params: try KdfParams(json: kj))
-		let current = try await openWrapKey(store, derived.accountKey, keystore: keystore)
-		let priv: PrivKeys
-		do { priv = try current.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) } } catch { throw VaultError.incorrectPassphrase }
-		let oldProvider = try store.meta("keystoreProvider"), oldId = try store.meta("keystoreId")
-		let (wrap, meta) = enable ? try await createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
-		let resealed = try wrap.withData {
-			try sealPriv([("userSign", priv.userSign.data), ("userEnc", priv.userEnc.data), ("deviceSign", priv.deviceSign.data), ("deviceEnc", priv.deviceEnc.data)], under: $0)
+
+		return try await store.withKeyWrapLock {
+			guard try isInitialized(store) else { throw VaultError.notInitialized }
+			let oldProvider = try store.meta("keystoreProvider"), oldId = try store.meta("keystoreId")
+			let current = try await openWrapKey(store, derived.accountKey, keystore: keystore)
+			let priv: PrivKeys
+			do { priv = try current.withData { try openPriv(try requireMeta(store, "encPrivKeys"), key: $0) } }
+			catch let err as VaultError { throw err }
+			catch { throw VaultError.incorrectPassphrase }
+			let (wrap, meta) = enable ? try await createWrapKey(derived.accountKey, keystore: keystore) : (derived.accountKey, WrapMeta())
+			let resealed = try wrap.withData { try sealPriv(priv, under: $0) }
+			try store.transaction(immediate: true) {
+				try persistWrapMeta(store, meta)
+				try store.setMeta("encPrivKeys", resealed)
+			}
+			if let op = oldProvider, !op.isEmpty, let oid = oldId, let ks = keystore, ks.name == op, oid != meta.id { try await ks.delete(id: oid) }
+			let now = try store.meta("keystoreProvider") ?? ""
+			return now.isEmpty ? "none" : now
 		}
-		try store.transaction {
-			try persistWrapMeta(store, meta)
-			try store.setMeta("encPrivKeys", resealed)
-		}
-		if let op = oldProvider, !op.isEmpty, let oid = oldId, let ks = keystore, ks.name == op, oid != meta.id { try await ks.delete(id: oid) }
-		let now = try store.meta("keystoreProvider") ?? ""
-		return now.isEmpty ? "none" : now
 	}
 }

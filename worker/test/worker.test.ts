@@ -415,7 +415,7 @@ test("worker handler: health + auth gate (shared authorizeHeaders)", async () =>
 		await handle(req("GET", "/health", {}), store, { authorize: async () => true }),
 		{
 			status: 200,
-			body: { ok: true },
+			body: { ok: true, protocolVersion: 2, capabilities: ["pq-v2"] },
 		},
 	);
 	const cfg = { serviceTokens: new Set(["good"]) };
@@ -560,4 +560,61 @@ test("relay persists only auth entries that replay applies (Swift relay parity)"
 		admitAuth,
 	});
 	assert.equal((store.authExcept("t1", new Set()) as LogEntry[]).length, chain.length);
+
+	// Valid set-device-pq is admitted; bad-length set-device-pq is rejected.
+	const goodPq = makeEntry(
+		heads(chain),
+		{
+			type: "set-device-pq",
+			userId: "u1",
+			deviceId: devAId,
+			devicePqPub: Buffer.alloc(1216, 7).toString("base64"),
+		},
+		devAId,
+		"device",
+		devA.sign.privateKey,
+	);
+	const badPq = makeEntry(
+		heads(chain),
+		{
+			type: "set-device-pq",
+			userId: "u1",
+			deviceId: devAId,
+			devicePqPub: Buffer.alloc(32, 7).toString("base64"),
+		},
+		devAId,
+		"device",
+		devA.sign.privateKey,
+	);
+	await handle(req("POST", "/push", { teamId: "t1", ops: [], authLog: [goodPq, badPq] }), store, {
+		authorize: async () => true,
+		admitAuth,
+	});
+	const afterPq = (store.authExcept("t1", new Set()) as LogEntry[]).map(entryHash);
+	assert.equal(afterPq.includes(entryHash(goodPq)), true);
+	assert.equal(afterPq.includes(entryHash(badPq)), false);
+});
+
+test("worker /health and /sync advertise protocolVersion 2 and capabilities", async () => {
+	const store = memStore();
+	const synced = await handle(
+		req("POST", "/sync", { teamId: "t1", vector: {}, authHashes: [], rotationIds: [] }),
+		store,
+		{ authorize: async () => true },
+	);
+	assert.equal(synced.status, 200);
+	const body = synced.body as { relayProtocolVersion?: number; relayCapabilities?: string[] };
+	assert.equal(body.relayProtocolVersion, 2);
+	assert.deepEqual(body.relayCapabilities, ["pq-v2"]);
+
+	// Edge worker.fetch /health also advertises protocolVersion + capabilities
+	const env = {
+		RELAY_DO: {
+			idFromName: () => "unused",
+			get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+		},
+	};
+	const res = await worker.fetch(new Request("https://relay.test/health", { method: "GET" }), env);
+	assert.equal(res.status, 200);
+	assert.deepEqual(await res.json(), { ok: true, protocolVersion: 2, capabilities: ["pq-v2"] });
 });

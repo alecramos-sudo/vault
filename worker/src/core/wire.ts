@@ -5,6 +5,12 @@
 import type { EntryBody, LogEntry } from "./authlog.ts";
 import type { OpEnvelope } from "./protocol.ts";
 
+// Relay protocol version and capabilities advertised on /health and /sync.
+// Capabilities are added only as each feature is implemented on the relay
+// (pq-enforce in PR 4, compact in PR 5, device-auth in PR 6).
+export const RELAY_PROTOCOL_VERSION = 2;
+export const RELAY_CAPABILITIES = ["pq-v2"] as const;
+
 // The key a rotation record is stored and advertised under.
 export const rotationId = (epoch: number, deviceId: string): string => `${epoch}:${deviceId}`;
 
@@ -26,8 +32,18 @@ const wellFormedBody = (b: unknown): b is EntryBody => {
 			return isStr(o.userId) && isStr(o.userSignPub) && isStr(o.userEncPub) && isStr(o.role);
 		case "add-device":
 			return (
-				isStr(o.userId) && isStr(o.deviceId) && isStr(o.deviceSignPub) && isStr(o.deviceEncPub)
+				isStr(o.userId) &&
+				isStr(o.deviceId) &&
+				isStr(o.deviceSignPub) &&
+				isStr(o.deviceEncPub) &&
+				(o.devicePqPub === undefined || isStr(o.devicePqPub)) &&
+				(o.createdAtMs === undefined ||
+					(typeof o.createdAtMs === "number" &&
+						Number.isSafeInteger(o.createdAtMs) &&
+						o.createdAtMs >= 0))
 			);
+		case "set-device-pq":
+			return isStr(o.userId) && isStr(o.deviceId) && isStr(o.devicePqPub);
 		case "prove-device":
 		case "remove-device":
 			return isStr(o.userId) && isStr(o.deviceId);

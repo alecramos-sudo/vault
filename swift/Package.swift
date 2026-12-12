@@ -10,8 +10,9 @@ import PackageDescription
 let unixOnly = TargetDependencyCondition.when(platforms: [.macOS, .iOS, .linux])
 let darwin = TargetDependencyCondition.when(platforms: [.macOS, .iOS])
 
-// Apple SDKs ship sqlite3. pkg-config on a Mac with Homebrew's sqlite adds that macOS-only
-// library path to every Apple link, which breaks the iOS app, so only Linux asks pkg-config.
+// Apple SDKs ship sqlite3. pkg-config on a Mac with Homebrew's sqlite links that library
+// instead, so a shipped app would load a dylib only the build Mac has, and the iOS link fails on
+// that macOS-only library; only Linux asks pkg-config.
 #if os(Linux)
 	let sqlitePkgConfig: String? = "sqlite3"
 #else
