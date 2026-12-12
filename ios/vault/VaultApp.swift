@@ -34,6 +34,9 @@ struct VaultApp: App {
 // background-and-return and skip .background.
 struct RootView: View {
 	@Environment(AppState.self) private var state
+	private var offerBinding: Binding<Bool> {
+		Binding(get: { state.offerFaceID }, set: { if !$0 { state.offerFaceID = false } })
+	}
 	@Environment(\.scenePhase) private var scenePhase
 
 	var body: some View {
@@ -47,6 +50,12 @@ struct RootView: View {
 		}
 		.overlay {
 			if scenePhase != .active { PrivacyCover() }
+		}
+		.alert("Unlock with \(Biometry.name) next time?", isPresented: offerBinding) {
+			Button("Turn On") { state.setFaceIDUnlock(true) }
+			Button("Not Now", role: .cancel) { state.declineFaceIDOffer() }
+		} message: {
+			Text("This iPhone keeps the passphrase behind \(Biometry.name), so you won't need to type it. You can change this in Settings.")
 		}
 		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
 			state.lock()

@@ -22,6 +22,20 @@ struct SettingsView: View {
 		NavigationStack {
 			Form {
 				Section {
+					Toggle(
+						"Unlock with \(Biometry.name)",
+						isOn: Binding(get: { state.faceIDEnabled }, set: { state.setFaceIDUnlock($0) }))
+					.disabled(!FaceIDUnlockStore.biometryAvailable || (state.phase != .unlocked && !state.faceIDEnabled))
+				} footer: {
+					if !FaceIDUnlockStore.biometryAvailable {
+						Text("Set up \(Biometry.name) in iOS Settings to use it here.")
+					} else if state.phase != .unlocked && !state.faceIDEnabled {
+						Text("Unlock the vault with its passphrase first.")
+					} else {
+						Text("Keeps this iPhone's passphrase for \(state.currentVault) behind \(Biometry.name). Your passcode alone can't read it, and adding a new face turns it off.")
+					}
+				}
+				Section {
 					Button("Relay settings…", systemImage: "antenna.radiowaves.left.and.right") { showRelay = true }
 				}
 				#if canImport(FeedbackKit)

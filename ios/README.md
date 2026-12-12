@@ -25,6 +25,11 @@ as values. The engine keeps its replicas in the app container under
   presence. Unlocking asks for Face ID once, and that verified `LAContext` covers every
   command until the app locks (`SecureEnclaveSession`). Where the enclave cannot mint a
   key, the engine falls back to the Keychain tier (this device only).
+- **Unlock with Face ID.** After a passphrase unlock the app offers to keep that vault's
+  passphrase in its own keychain, readable only after a Face ID (or Touch ID) match from the
+  currently enrolled set (`.biometryCurrentSet`, this device only). The lock screen then asks
+  for Face ID first; cancelling leaves the passphrase field. The device passcode alone can't
+  read it, and enrolling a new face removes it. Settings turns it on or off per vault.
 - **Locking.** The app locks when it enters the background and after 5 minutes without a
   touch, and covers its UI whenever the scene is not active (app switcher, Face ID sheet).
 - **Clipboard.** Copied secrets and codes are local-only (no Universal Clipboard) and expire

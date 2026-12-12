@@ -26,15 +26,30 @@ final class AppState {
 	private(set) var vaults: [String] = []
 	private(set) var selectedVault: String?  // nil → the engine default ("personal")
 
+	// Set after a passphrase unlock when Face ID unlock is available but not on yet.
+	var offerFaceID = false
+	private var faceIDRevision = 0
+
 	let relay: RelaySettings
+	@ObservationIgnored private let faceID: FaceIDUnlockStore
+	@ObservationIgnored private var faceIDAutoArmed = true
 	@ObservationIgnored private let cli: VaultCLI
 	@ObservationIgnored private var passphrase = ""  // session only; cleared on lock
 	@ObservationIgnored private var lastActivity = Date.now
 	@ObservationIgnored private var idleTask: Task<Void, Never>?
 
-	init(cli: VaultCLI = VaultCLI(), relay: RelaySettings? = nil) {
+	init(cli: VaultCLI = VaultCLI(), relay: RelaySettings? = nil, faceID: FaceIDUnlockStore = FaceIDUnlockStore()) {
 		self.cli = cli
 		self.relay = relay ?? RelaySettings()
+		self.faceID = faceID
+	}
+
+	// nil selects the engine default.
+	var currentVault: String { selectedVault ?? "personal" }
+
+	var faceIDEnabled: Bool {
+		_ = faceIDRevision
+		return faceID.isEnabled(vault: currentVault)
 	}
 
 	// Lock after this long without a touch while unlocked.
@@ -65,20 +80,81 @@ final class AppState {
 	// Verify the passphrase by listing items; keep it only on success. A vault sealed to
 	// the Secure Enclave asks for Face ID once here, and that verified context covers
 	// every command until the app locks.
-	func unlock(passphrase candidate: String) async {
+	func unlock(passphrase candidate: String, verified context: LAContext? = nil) async {
 		phase = .unlocking
 		errorMessage = nil
 		do {
-			try await beginBiometricSessionIfNeeded()
+			try await beginBiometricSessionIfNeeded(using: context)
 			let list = try await cli.run(["list"], secrets: [candidate], as: ListResponse.self)
 			passphrase = candidate
 			items = list.items
 			enterUnlocked()
+			if context == nil, FaceIDUnlockStore.biometryAvailable, !faceIDEnabled,
+				!UserDefaults.standard.bool(forKey: declinedKey)
+			{
+				offerFaceID = true
+			}
 		} catch {
 			lock()
 			report(error)
 		}
 	}
+
+	// The lock screen calls this once per lock; a cancelled prompt leaves the passphrase field.
+	func consumeFaceIDAutoAttempt() -> Bool {
+		guard faceIDAutoArmed, phase == .locked, faceIDEnabled else { return false }
+		faceIDAutoArmed = false
+		return true
+	}
+
+	func unlockWithFaceID() async {
+		guard phase == .locked, faceIDEnabled else { return }
+		faceIDAutoArmed = false
+		errorMessage = nil
+		let vault = currentVault
+		let context = LAContext()
+		do {
+			try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Unlock \(vault)")
+		} catch let error as LAError where [.userCancel, .appCancel, .systemCancel, .userFallback].contains(error.code) {
+			return
+		} catch {
+			errorMessage = "\(Biometry.name) isn't available right now. Enter your passphrase."
+			return
+		}
+		let saved: String
+		do {
+			saved = try faceID.read(vault: vault, context: context)
+		} catch FaceIDUnlockStore.Failure.cancelled {
+			return
+		} catch {
+			faceIDRevision += 1
+			errorMessage = "\(Biometry.name) changed on this iPhone. Enter your passphrase, then turn \(Biometry.name) unlock back on in Settings."
+			return
+		}
+		await unlock(passphrase: saved, verified: context)
+	}
+
+	func setFaceIDUnlock(_ on: Bool) {
+		defer { faceIDRevision += 1 }
+		offerFaceID = false
+		guard on else {
+			faceID.remove(vault: currentVault)
+			return
+		}
+		guard phase == .unlocked, !passphrase.isEmpty else { return }
+		do {
+			try faceID.save(passphrase, vault: currentVault)
+		} catch {
+			report(error)
+		}
+	}
+
+	func declineFaceIDOffer() {
+		offerFaceID = false
+		UserDefaults.standard.set(true, forKey: declinedKey)
+	}
+
+	private var declinedKey: String { "faceid-unlock.declined.\(currentVault)" }
 
 	func lock() {
 		idleTask?.cancel()
@@ -86,6 +162,8 @@ final class AppState {
 		passphrase = ""
 		items = []
 		SecureEnclaveSession.end()
+		offerFaceID = false
+		faceIDAutoArmed = true
 		phase = .locked
 	}
 
@@ -107,9 +185,15 @@ final class AppState {
 		}
 	}
 
-	private func beginBiometricSessionIfNeeded() async throws {
+	// A context that already passed Face ID (Face ID unlock) covers the enclave unseal too, so
+	// the user sees one prompt.
+	private func beginBiometricSessionIfNeeded(using verified: LAContext? = nil) async throws {
 		let status = try await cli.run(["keystore", "status"], as: KeystoreStatus.self)
 		guard status.provider == SecureEnclaveKeyStore.providerName else { return }
+		if let verified {
+			SecureEnclaveSession.begin(verified)
+			return
+		}
 		let context = LAContext()
 		context.localizedReason = "Unlock your vault"
 		do {

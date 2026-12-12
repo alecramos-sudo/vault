@@ -6,6 +6,7 @@ import SwiftUI
 
 struct UnlockView: View {
 	@Environment(AppState.self) private var state
+	@Environment(\.scenePhase) private var scenePhase
 	@State private var passphrase = ""
 	@State private var sheet: Sheet?
 	@FocusState private var passphraseFocused: Bool
@@ -55,6 +56,10 @@ struct UnlockView: View {
 					}
 				}
 			}
+			.task(id: state.selectedVault) { autoFaceID() }
+			.onChange(of: scenePhase) { _, phase in
+				if phase == .active { autoFaceID() }
+			}
 			.sheet(item: $sheet) { which in
 				switch which {
 				case .create: CreateVaultView()
@@ -67,6 +72,17 @@ struct UnlockView: View {
 
 	private var unlockSection: some View {
 		Group {
+			if state.faceIDEnabled {
+				Section {
+					Button {
+						Task { await state.unlockWithFaceID() }
+					} label: {
+						Label("Unlock with \(Biometry.name)", systemImage: "faceid")
+							.frame(maxWidth: .infinity)
+					}
+					.disabled(busy)
+				}
+			}
 			Section {
 				if state.vaults.count > 1 {
 					Picker("Vault", selection: vaultBinding) {
@@ -123,6 +139,11 @@ struct UnlockView: View {
 			get: { state.selectedVault ?? state.vaults.first ?? "" },
 			set: { state.select(vault: $0) }
 		)
+	}
+
+	private func autoFaceID() {
+		guard scenePhase == .active, sheet == nil, state.consumeFaceIDAutoAttempt() else { return }
+		Task { await state.unlockWithFaceID() }
 	}
 
 	private func unlock() {
