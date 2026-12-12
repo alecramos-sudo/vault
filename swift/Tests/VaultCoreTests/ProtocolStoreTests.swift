@@ -160,4 +160,20 @@ import Testing
 		let perms = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
 		#expect(perms == 0o600)
 	}
+
+	@Test func rejectsFileURIPaths() throws {
+		let path = tempDB()
+		defer { try? FileManager.default.removeItem(atPath: path) }
+		for uri in ["file:\(path)", "file://\(path)?mode=rwc", "FILE:\(path)", "File:///tmp/vault.db"] {
+			#expect(throws: StoreError.self) {
+				_ = try Store(path: uri)
+			}
+			#expect(throws: StoreError.self) {
+				_ = try Store.peekMeta(path: uri, "vaultId")
+			}
+		}
+		#expect(!FileManager.default.fileExists(atPath: path))
+		let mem = try Store(path: ":memory:")
+		#expect(try mem.meta("absent") == nil)
+	}
 }

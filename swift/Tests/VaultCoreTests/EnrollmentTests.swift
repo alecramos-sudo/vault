@@ -34,7 +34,7 @@ private func copyAll(_ from: Store, _ to: Store) throws {
 		let a = try VaultEngine.authNewDevice(store: s2, password: pass, kdf: kdf)
 		let b = try await owner.deviceAdd(a, relay: RelayInfo(url: "http://r", token: "SECRET", accessId: "id", accessSecret: "SECRET2"))
 		let sas = try await VaultEngine.deviceConfirm(store: s2, password: pass, token: b)
-		let ownerSas = await owner.enrollmentSas(newDeviceSignPub: a.signPub)
+		let ownerSas = await owner.enrollmentSas(for: a)
 		#expect(sas == ownerSas)
 		#expect(sas.count == 6)
 
@@ -70,7 +70,7 @@ private func copyAll(_ from: Store, _ to: Store) throws {
 		await #expect(throws: VaultError.self) { try await owner.shareVault(invite, role: .owner) }
 		let join = try await owner.shareVault(invite, role: .member)
 		let (uid, sas) = try await VaultEngine.joinConfirm(store: sj, password: pass, token: join)
-		let ownerSas = await owner.enrollmentSas(newDeviceSignPub: invite.deviceSignPub)
+		let ownerSas = await owner.enrollmentSas(for: invite)
 		#expect(uid == invite.userId && sas == ownerSas)
 		// A used token cannot enrol the device twice.
 		await #expect(throws: VaultError.self) { try await VaultEngine.joinConfirm(store: sj, password: pass, token: join) }
@@ -127,7 +127,7 @@ private func copyAll(_ from: Store, _ to: Store) throws {
 		let b = try await owner.recoverDevice(invite.userId, orgPrivate: orgKey, token: a)
 		#expect(b.userId == invite.userId)
 		let sas = try await VaultEngine.deviceConfirm(store: sn, password: Data("new".utf8), token: b)
-		let ownerSas = await owner.enrollmentSas(newDeviceSignPub: a.signPub)
+		let ownerSas = await owner.enrollmentSas(for: a)
 		#expect(sas == ownerSas)
 		try copyAll(sn, so)
 		try copyAll(so, sn)

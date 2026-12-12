@@ -29,6 +29,9 @@ let help = """
 	  vaults                       List local vaults
 	  rotate                       Issue a new key epoch (conflict-free)
 	  device-remove (--device <id> | --user <id>)   Revoke a device or a person, then rotate
+	  pq-status [--relay <url>]    Show device PQ readiness, pending age, and relay capabilities
+	  pq-upgrade [--relay <url>]   Generate an X-Wing key locally and append set-device-pq (sync is
+	                               optional; publishes if --relay or a saved relay is configured)
 
 	Global: --vault <name> selects a vault (default "\(defaultVault)"); --db <path> overrides the file.
 	  --json                       Emit one JSON object per command (machine contract).
@@ -40,12 +43,12 @@ let help = """
 	                               Anti-entropy round with the relay (env: VAULT_RELAY_TOKEN,
 	                               CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET; defaults to the saved relay)
 
-	Devices (token handshake)
+	Devices (token handshake; PQ devices require an upgraded authorizer)
 	  auth                         New device: generate keys, print Token A
 	  device-add --token <A> [--relay <url>]   Authorized device: seal grants, print Token B
 	  device-confirm --token <B>   New device: unseal vault key, build replica
 
-	Sharing with other people
+	Sharing with other people (PQ invites require an upgraded admin for SAS match)
 	  invite                       Joiner: generate a user identity, print Invite Token
 	  share --token <invite> [--role member|admin] [--relay <url>]   Admin: print Join Token
 	  join --token <join>          Joiner: validate, add own device, build replica
@@ -58,7 +61,7 @@ let help = """
 	  keystore (status|enable|disable)   OS-keychain second factor for at-rest keys
 	  run [--env <file>] [--allow-missing] [--mask] -- <cmd> [args...]
 	  run-only [enable]            Show or turn on run-only mode for this box: only run, list,
-	                               vaults, sync and enrollment work; run always masks.
+	                               vaults, sync, pq-status, pq-upgrade and enrollment work; run always masks.
 	                               Also stamps each replica, so the flag follows the database.
 	  --passphrase-file <path>     Read the passphrase from a file (also $VAULT_PASSPHRASE_FILE).
 	                               Refuses symlinks, other owners and group/other permissions.
@@ -348,6 +351,24 @@ func run(_ argv: [String]) async throws -> Int32 {
 func describe(_ error: Error) -> String {
 	(error as? VaultError)?.description ?? (error as? StoreError)?.description ?? (error as? RelayError)?.description
 		?? (error as? TotpError)?.description ?? "\(error)"
+}
+
+public enum TokenQR {
+	// Returns the compact 1,345-byte binary QR frame when `encoded` is a v2 PQ TokenA; nil otherwise.
+	public static func encodeTokenA(_ encoded: String) -> Data? {
+		guard let token = try? TokenA.decode(encoded), token.pqPub != nil else { return nil }
+		return try? token.encodeQRBinary()
+	}
+
+	// Decodes a 1,345-byte binary TokenA QR payload into its canonical base64-JSON string.
+	public static func decodeTokenA(_ binary: Data) -> String? {
+		(try? TokenA.decodeQRBinary(binary))?.encoded
+	}
+
+	// Extracts raw QR byte-mode payload bytes from CIQRCodeDescriptor.errorCorrectedPayload.
+	public static func extractByteModePayload(errorCorrectedPayload: Data, symbolVersion: Int) -> Data? {
+		QRByteMode.extractPayload(errorCorrectedPayload: errorCorrectedPayload, symbolVersion: symbolVersion)
+	}
 }
 
 public enum VaultCommands {

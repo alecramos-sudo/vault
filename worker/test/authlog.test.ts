@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	admissible,
 	replay,
 	makeEntry,
 	heads,
 	entryHash,
 	deviceSignKey,
+	wellFormedEntry,
+	XWING_PUB_BYTES,
 	type LogEntry,
 	type EntryBody,
 	deviceIdOf,
@@ -351,4 +354,380 @@ test("an owner device may enroll a device for another member (recovery); others 
 	// holding it could otherwise re-enroll itself).
 	const self = enroll(rec.chain, "bob", id(), "bob", "user", bobId.sign.privateKey);
 	assert.equal(replay(self.chain, "v1").members.get("bob")!.devices.has(self.deviceId), false);
+});
+
+test("add-device devicePqPub/createdAtMs and set-device-pq replay, rotation, fork, and rejections", () => {
+	const pqKey = (fill: number) => Buffer.alloc(XWING_PUB_BYTES, fill).toString("base64");
+	const owner = id();
+	const dev1 = id();
+	const dev2 = id();
+	const bob = id();
+	const bobDev = id();
+	const dev1Id = deviceIdOf(dev1.sign.publicKey.toString("base64"));
+	const dev2Id = deviceIdOf(dev2.sign.publicKey.toString("base64"));
+	const bobDevId = deviceIdOf(bobDev.sign.publicKey.toString("base64"));
+
+	let chain: LogEntry[] = [];
+	chain = add(chain, genesis(owner, "owner", "v1"), "owner", "user", owner.sign.privateKey);
+	chain = add(
+		chain,
+		{
+			type: "add-device",
+			userId: "owner",
+			deviceId: dev1Id,
+			deviceSignPub: dev1.sign.publicKey.toString("base64"),
+			deviceEncPub: dev1.enc.publicKey.toString("base64"),
+			devicePqPub: pqKey(1),
+			createdAtMs: 1_700_000_000_000,
+		},
+		"owner",
+		"user",
+		owner.sign.privateKey,
+	);
+	chain = add(
+		chain,
+		{ type: "prove-device", userId: "owner", deviceId: dev1Id },
+		dev1Id,
+		"device",
+		dev1.sign.privateKey,
+	);
+	// dev2 enrolled without pqPub (Stage A), initially pending
+	chain = add(
+		chain,
+		{
+			type: "add-device",
+			userId: "owner",
+			deviceId: dev2Id,
+			deviceSignPub: dev2.sign.publicKey.toString("base64"),
+			deviceEncPub: dev2.enc.publicKey.toString("base64"),
+			createdAtMs: 1_700_000_005_000,
+		},
+		dev1Id,
+		"device",
+		dev1.sign.privateKey,
+	);
+
+	// Pending device cannot publish set-device-pq before prove-device
+	const pendingSet = makeEntry(
+		heads(chain),
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(2) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	assert.deepEqual(admissible([pendingSet], chain, "v1"), []);
+	assert.equal(
+		replay([...chain, pendingSet], "v1")
+			.members.get("owner")!
+			.pendingDevices.get(dev2Id)!.pqPub,
+		undefined,
+	);
+
+	// Prove dev2 and add bob + bobDev
+	chain = add(
+		chain,
+		{ type: "prove-device", userId: "owner", deviceId: dev2Id },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	chain = add(chain, userBody("bob", bob, "member"), dev1Id, "device", dev1.sign.privateKey);
+	chain = add(
+		chain,
+		{
+			type: "add-device",
+			userId: "bob",
+			deviceId: bobDevId,
+			deviceSignPub: bobDev.sign.publicKey.toString("base64"),
+			deviceEncPub: bobDev.enc.publicKey.toString("base64"),
+		},
+		"bob",
+		"user",
+		bob.sign.privateKey,
+	);
+	chain = add(
+		chain,
+		{ type: "prove-device", userId: "bob", deviceId: bobDevId },
+		bobDevId,
+		"device",
+		bobDev.sign.privateKey,
+	);
+
+	// Rejection cases: user signer, sibling device, owner for another user, wrong userId,
+	// wrong pqPub byte lengths, non-canonical base64, forged sig, bad add-device pqPub
+	const badPqDev = id();
+	const badPqDevId = deviceIdOf(badPqDev.sign.publicKey.toString("base64"));
+	const rejected: LogEntry[] = [
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(2) },
+			"owner",
+			"user",
+			owner.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(2) },
+			dev1Id,
+			"device",
+			dev1.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "bob", deviceId: bobDevId, devicePqPub: pqKey(2) },
+			dev1Id,
+			"device",
+			dev1.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "bob", deviceId: dev2Id, devicePqPub: pqKey(2) },
+			dev2Id,
+			"device",
+			dev2.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{
+				type: "set-device-pq",
+				userId: "owner",
+				deviceId: dev2Id,
+				devicePqPub: Buffer.alloc(32, 2).toString("base64"),
+			},
+			dev2Id,
+			"device",
+			dev2.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{
+				type: "set-device-pq",
+				userId: "owner",
+				deviceId: dev2Id,
+				devicePqPub: Buffer.alloc(1215, 2).toString("base64"),
+			},
+			dev2Id,
+			"device",
+			dev2.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{
+				type: "set-device-pq",
+				userId: "owner",
+				deviceId: dev2Id,
+				devicePqPub: Buffer.alloc(1217, 2).toString("base64"),
+			},
+			dev2Id,
+			"device",
+			dev2.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: `${pqKey(2)}\n` },
+			dev2Id,
+			"device",
+			dev2.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(2) },
+			dev2Id,
+			"device",
+			dev1.sign.privateKey,
+		),
+		makeEntry(
+			heads(chain),
+			{
+				type: "add-device",
+				userId: "owner",
+				deviceId: badPqDevId,
+				deviceSignPub: badPqDev.sign.publicKey.toString("base64"),
+				deviceEncPub: badPqDev.enc.publicKey.toString("base64"),
+				devicePqPub: Buffer.alloc(64, 9).toString("base64"),
+			},
+			dev1Id,
+			"device",
+			dev1.sign.privateKey,
+		),
+	];
+	for (const bad of rejected) {
+		assert.deepEqual(admissible([bad], chain, "v1"), [], "bad entry must not be admissible");
+		assert.equal(replay([...chain, bad], "v1").appliedHashes.has(entryHash(bad)), false);
+	}
+
+	// Valid self-signed set-device-pq applies and is admissible, and later rotation overrides it
+	const set1 = makeEntry(
+		heads(chain),
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(2) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	assert.deepEqual(admissible([set1], chain, "v1"), [set1]);
+	chain = [...chain, set1];
+	chain = add(
+		chain,
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(3) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	const m = replay(chain, "v1");
+	assert.equal(m.members.get("owner")!.devices.get(dev1Id)!.pqPub, pqKey(1));
+	assert.equal(m.members.get("owner")!.devices.get(dev1Id)!.createdAtMs, 1_700_000_000_000);
+	assert.equal(m.members.get("owner")!.devices.get(dev2Id)!.pqPub, pqKey(3));
+	assert.equal(m.members.get("owner")!.devices.get(dev2Id)!.createdAtMs, 1_700_000_005_000);
+
+	// Concurrent set-device-pq fork reconciles identically in either arrival order
+	const forkParents = heads(chain);
+	const forkA = makeEntry(
+		forkParents,
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(4) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	const forkB = makeEntry(
+		forkParents,
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(5) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	assert.equal(
+		replay([...chain, forkA, forkB], "v1")
+			.members.get("owner")!
+			.devices.get(dev2Id)!.pqPub,
+		replay([...chain, forkB, forkA], "v1")
+			.members.get("owner")!
+			.devices.get(dev2Id)!.pqPub,
+	);
+
+	// Removed device cannot publish set-device-pq
+	chain = add(
+		chain,
+		{ type: "remove-device", userId: "owner", deviceId: dev2Id },
+		dev1Id,
+		"device",
+		dev1.sign.privateKey,
+	);
+	const afterRemove = makeEntry(
+		heads(chain),
+		{ type: "set-device-pq", userId: "owner", deviceId: dev2Id, devicePqPub: pqKey(6) },
+		dev2Id,
+		"device",
+		dev2.sign.privateKey,
+	);
+	assert.deepEqual(admissible([afterRemove], chain, "v1"), []);
+
+	// Malformed shapes rejected by wellFormedEntry
+	const badShapes: unknown[] = [
+		{
+			parents: [],
+			body: {
+				type: "add-device",
+				userId: "u",
+				deviceId: "d",
+				deviceSignPub: "s",
+				deviceEncPub: "e",
+				devicePqPub: 42,
+			},
+			signerId: "u",
+			signerKind: "user",
+			sig: "x",
+		},
+		{
+			parents: [],
+			body: {
+				type: "add-device",
+				userId: "u",
+				deviceId: "d",
+				deviceSignPub: "s",
+				deviceEncPub: "e",
+				createdAtMs: -5,
+			},
+			signerId: "u",
+			signerKind: "user",
+			sig: "x",
+		},
+		{
+			parents: [],
+			body: {
+				type: "add-device",
+				userId: "u",
+				deviceId: "d",
+				deviceSignPub: "s",
+				deviceEncPub: "e",
+				createdAtMs: 1.5,
+			},
+			signerId: "u",
+			signerKind: "user",
+			sig: "x",
+		},
+		{
+			parents: [],
+			body: {
+				type: "add-device",
+				userId: "u",
+				deviceId: "d",
+				deviceSignPub: "s",
+				deviceEncPub: "e",
+				createdAtMs: Number.MAX_SAFE_INTEGER + 1,
+			},
+			signerId: "u",
+			signerKind: "user",
+			sig: "x",
+		},
+		{
+			parents: [],
+			body: { type: "set-device-pq", userId: "u", deviceId: "d" },
+			signerId: "d",
+			signerKind: "device",
+			sig: "x",
+		},
+	];
+	for (const s of badShapes) assert.equal(wellFormedEntry(s), false);
+	// Boundary createdAtMs values (0 and MAX_SAFE_INTEGER) are well-formed
+	for (const ts of [0, Number.MAX_SAFE_INTEGER]) {
+		assert.equal(
+			wellFormedEntry({
+				parents: [],
+				body: {
+					type: "add-device",
+					userId: "u",
+					deviceId: "d",
+					deviceSignPub: "s",
+					deviceEncPub: "e",
+					createdAtMs: ts,
+				},
+				signerId: "u",
+				signerKind: "user",
+				sig: "x",
+			}),
+			true,
+		);
+	}
+});
+
+test("forward-compat: unknown future entry signed by active device is admitted and does not break descendants", () => {
+	const o = ownerRoot(id());
+	const future = makeEntry(
+		heads(o.chain),
+		{ type: "future-pq-entry", deviceId: o.deviceId } as unknown as EntryBody,
+		o.deviceId,
+		"device",
+		o.priv,
+	);
+	const bob = makeEntry([future.hash], userBody("bob", id()), o.deviceId, "device", o.priv);
+	const admitted = admissible([future, bob], o.chain, "v1");
+	assert.deepEqual(
+		admitted.map(entryHash),
+		[future.hash, bob.hash],
+		"both signed future entry and descendant are admitted",
+	);
+	const m = replay([...o.chain, future, bob], "v1");
+	assert.equal(m.appliedHashes.has(future.hash), false);
+	assert.equal(m.appliedHashes.has(bob.hash), true);
+	assert.equal(m.members.get("bob")!.active, true);
 });
