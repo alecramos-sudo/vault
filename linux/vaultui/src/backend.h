@@ -117,9 +117,11 @@ public:
     Q_INVOKABLE void addItem(const QString &title, const QString &itemType, const QString &username,
                              const QString &password, const QString &totp, const QString &url,
                              const QString &notes, int requestId = 0);
+    // A non-empty newTitle different from title renames the item.
     Q_INVOKABLE void editItem(const QString &title, const QString &itemType, const QVariantList &fields,
-                              const QString &newPassword, int requestId = 0);
+                              const QString &newPassword, int requestId = 0, const QString &newTitle = {});
     Q_INVOKABLE void removeItem(const QString &title);
+    Q_INVOKABLE QString generatePassword() const;
 
     Q_INVOKABLE void noteActivity();
     Q_INVOKABLE void setWindowActive(bool active);

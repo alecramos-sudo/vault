@@ -1,12 +1,15 @@
 #include "backend.h"
+#include "passwordgenerator.h"
 #include "processvaultclient.h"
 #include "securebuffer.h"
 
+#include <QCollator>
 #include <QDateTime>
 #include <QEvent>
 #include <QPointer>
 #include <QSet>
 #include <QVariantMap>
+#include <algorithm>
 
 namespace {
 
@@ -96,6 +99,10 @@ QVariantList Backend::detailFields() const {
     for (auto it = m_rawDetailFields.constBegin(); it != m_rawDetailFields.constEnd(); ++it) {
         if (it.key() == "title" || it.key() == "username")
             continue;
+        // The one-time code row stands for the secret; only a secret the CLI
+        // could not turn into a code stays listed, masked, so it can be fixed.
+        if (it.key() == "totp" && m_hasTotp)
+            continue;
         const bool sensitive = (it.key() == "totp");
         QVariantMap row;
         row.insert("key", it.key());
@@ -178,9 +185,14 @@ void Backend::setBusy(bool busy) {
 }
 
 void Backend::setError(const QString &error) {
-    if (m_errorMessage == error)
+    // The CLI reports errors in lowercase ("incorrect passphrase"); the UI
+    // shows them as sentences.
+    QString sentence = error;
+    if (!sentence.isEmpty())
+        sentence[0] = sentence.at(0).toUpper();
+    if (m_errorMessage == sentence)
         return;
-    m_errorMessage = error;
+    m_errorMessage = sentence;
     emit errorMessageChanged();
 }
 
@@ -467,12 +479,26 @@ void Backend::rebuildFilteredItems(const QString &preferredItemId, const QString
             && !item.itemType.contains(needle, Qt::CaseInsensitive)) {
             continue;
         }
-        QVariantMap row;
-        row.insert("itemId", item.itemId);
-        row.insert("title", title);
-        row.insert("itemType", item.itemType);
-        m_filteredItems.append(row);
         visible.append(&item);
+    }
+
+    // A to Z regardless of case, numbers in numeric order, ties by ID so the
+    // order never depends on what the CLI returned first.
+    QCollator collator;
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    collator.setNumericMode(true);
+    std::stable_sort(visible.begin(), visible.end(),
+                     [&collator](const VaultItemSummary *a, const VaultItemSummary *b) {
+                         const int order = collator.compare(a->displayTitle(), b->displayTitle());
+                         return order != 0 ? order < 0 : a->itemId < b->itemId;
+                     });
+
+    for (const VaultItemSummary *item : visible) {
+        QVariantMap row;
+        row.insert("itemId", item->itemId);
+        row.insert("title", item->displayTitle());
+        row.insert("itemType", item->itemType);
+        m_filteredItems.append(row);
     }
     emit itemsChanged();
 
@@ -930,7 +956,7 @@ void Backend::addItem(const QString &title, const QString &itemType, const QStri
                           self->setBusy(false);
                           if (!result.ok) {
                               self->setError(result.error);
-                              emit self->addFailed(result.error, requestId);
+                              emit self->addFailed(self->m_errorMessage, requestId);
                               return;
                           }
                           self->m_selectedItemId.clear();
@@ -944,7 +970,7 @@ void Backend::addItem(const QString &title, const QString &itemType, const QStri
 }
 
 void Backend::editItem(const QString &title, const QString &itemType, const QVariantList &fields,
-                       const QString &newPassword, int requestId) {
+                       const QString &newPassword, int requestId, const QString &newTitle) {
     auto fail = [this, requestId](const QString &msg) {
         setError(msg);
         emit editFailed(msg, requestId);
@@ -962,7 +988,24 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
         return;
     }
 
+    // The CLI keeps the title as an ordinary field, so a rename is one more
+    // title=... pair on the same edit.
+    const QString renamedTitle = newTitle.trimmed();
+    const bool renaming = !renamedTitle.isEmpty() && renamedTitle != title;
+    if (renaming) {
+        if (containsLineBreak(renamedTitle)) {
+            fail(tr("Field names and values cannot contain line breaks."));
+            return;
+        }
+        if (countItemsWithTitle(renamedTitle) >= 1) {
+            fail(tr("An item named \"%1\" already exists.").arg(renamedTitle));
+            return;
+        }
+    }
+
     QList<QPair<QString, QString>> pairs;
+    if (renaming)
+        pairs.append({"title", renamedTitle});
     QSet<QString> seenKeys;
     const bool matchesLoadedDetail = (m_hasDetail && m_detailTitle == title);
     for (const QVariant &entry : fields) {
@@ -1022,8 +1065,9 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
     const quint64 gen = m_sessionGeneration;
     const QString vault = m_selectedVault;
     QPointer<Backend> self(this);
+    const QString savedTitle = renaming ? renamedTitle : title;
     m_client->editItem(vault, m_passphrase, title, effectiveType, pairs,
-                       [self, gen, vault, title, requestId](VaultVoidResult result) {
+                       [self, gen, vault, savedTitle, renaming, requestId](VaultVoidResult result) {
                            if (!self)
                                return;
                            if (gen != self->m_sessionGeneration) {
@@ -1035,12 +1079,16 @@ void Backend::editItem(const QString &title, const QString &itemType, const QVar
                            self->setBusy(false);
                            if (!result.ok) {
                                self->setError(result.error);
-                               emit self->editFailed(result.error, requestId);
+                               emit self->editFailed(self->m_errorMessage, requestId);
                                return;
                            }
-                           self->setStatus(StatusKind::ItemSaved, title);
-                           emit self->itemSaved(title);
-                           emit self->editSucceeded(title, requestId);
+                           if (renaming && !self->m_selectedTitle.isEmpty()) {
+                               self->m_selectedTitle = savedTitle;
+                               emit self->selectedTitleChanged();
+                           }
+                           self->setStatus(StatusKind::ItemSaved, savedTitle);
+                           emit self->itemSaved(savedTitle);
+                           emit self->editSucceeded(savedTitle, requestId);
                            self->refresh();
                        });
 }
@@ -1084,6 +1132,10 @@ void Backend::removeItem(const QString &title) {
                              self->setStatus(StatusKind::ItemRemoved, title);
                              self->refresh();
                          });
+}
+
+QString Backend::generatePassword() const {
+    return PasswordGenerator::generate();
 }
 
 void Backend::noteActivity() {

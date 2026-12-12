@@ -31,6 +31,8 @@ ApplicationWindow {
     }
     readonly property bool hasRevealableSecret: backend.detailPasswords.length > 0 || win.firstSensitiveDetailFieldIndex >= 0
     readonly property var itemTypes: ["login", "note", "card", "identity"]
+    readonly property var itemTypeNames: itemTypes.map(function(t) { return win.localizedType(t) })
+    readonly property int itemDialogWidth: Math.min(win.width - 112, Math.round(460 * theme.textScale))
     readonly property int topBarHeight: Math.round(52 * theme.textScale)
     readonly property int footerHeight: Math.round(32 * theme.textScale)
     readonly property int sidebarWidth: Math.round(300 * theme.textScale)
@@ -158,10 +160,10 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+E"; enabled: backend.detailReady && !win.dialogOpen; onActivated: editDialog.open() }
     Shortcut { sequence: "Ctrl+F"; enabled: backend.unlocked && !win.dialogOpen; onActivated: { searchField.forceActiveFocus(); searchField.selectAll() } }
     Shortcut { sequence: "Ctrl+R"; enabled: backend.detailReady && win.hasRevealableSecret && !win.dialogOpen; onActivated: backend.togglePasswordRevealed() }
-    Shortcut { sequence: "Ctrl+U"; enabled: backend.detailReady && backend.detailUsername.length > 0 && !win.dialogOpen; onActivated: backend.copyUsername() }
+    Shortcut { id: copyUsernameShortcut; sequence: "Ctrl+U"; enabled: backend.detailReady && backend.detailUsername.length > 0 && !win.dialogOpen; onActivated: backend.copyUsername() }
     Shortcut { sequence: "Ctrl+P"; enabled: backend.detailReady && backend.detailPasswords.length > 0 && !win.dialogOpen; onActivated: backend.copyPassword(0) }
     Shortcut { sequence: "Ctrl+T"; enabled: backend.detailReady && backend.totpValid && !win.dialogOpen; onActivated: backend.copyTotp() }
-    Shortcut { sequence: "Ctrl+Backspace"; enabled: backend.detailReady && !win.dialogOpen; onActivated: deleteDialog.open() }
+    Shortcut { id: removeItemShortcut; sequence: "Ctrl+Backspace"; enabled: backend.detailReady && !win.dialogOpen; onActivated: deleteDialog.open() }
     Shortcut { sequence: "Up"; enabled: backend.unlocked && !win.dialogOpen; onActivated: win.moveSelection(-1) }
     Shortcut { sequence: "Down"; enabled: backend.unlocked && !win.dialogOpen; onActivated: win.moveSelection(1) }
     Shortcut { sequence: "Escape"; enabled: backend.unlocked && !win.dialogOpen && backend.searchQuery.length > 0; onActivated: backend.setSearchQuery("") }
@@ -172,6 +174,29 @@ ApplicationWindow {
         font.letterSpacing: 1.3
         font.capitalization: Font.AllUppercase
         horizontalAlignment: Text.AlignLeft
+    }
+
+    // A secret on one line in the fixed-width font. It never wraps, so a
+    // revealed value is never broken across lines; a long one scrolls sideways.
+    component SecretValue: Flickable {
+        property alias label: secretLabel
+        property alias text: secretLabel.text
+
+        implicitHeight: secretLabel.implicitHeight + (secretBar.size < 1 ? 6 : 0)
+        contentWidth: secretLabel.implicitWidth
+        contentHeight: secretLabel.implicitHeight
+        flickableDirection: Flickable.HorizontalFlick
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        onTextChanged: contentX = 0
+        ScrollBar.horizontal: VaultScrollBar { id: secretBar }
+
+        VaultText {
+            id: secretLabel
+            size: 13.5
+            color: theme.brightForeground
+            wrapMode: Text.NoWrap
+        }
     }
 
     component Hairline: Rectangle {
@@ -508,6 +533,20 @@ ApplicationWindow {
                                     onTextEdited: backend.setSearchQuery(text)
                                     Keys.onUpPressed: win.moveSelection(-1)
                                     Keys.onDownPressed: win.moveSelection(1)
+                                    // The field claims Ctrl+U (delete line) and Ctrl+Backspace
+                                    // (delete word) before any Shortcut sees them, and it has
+                                    // focus after unlock, so hand those two to the app here.
+                                    Keys.onPressed: (event) => {
+                                        if (event.modifiers !== Qt.ControlModifier)
+                                            return
+                                        const shortcut = event.key === Qt.Key_U ? copyUsernameShortcut
+                                                       : event.key === Qt.Key_Backspace ? removeItemShortcut
+                                                       : null
+                                        if (shortcut && shortcut.enabled) {
+                                            shortcut.activated()
+                                            event.accepted = true
+                                        }
+                                    }
                                 }
 
                                 SectionHeading {
@@ -751,15 +790,11 @@ ApplicationWindow {
                                                     Layout.fillWidth: true
                                                     spacing: 6
 
-                                                    VaultText {
-                                                        objectName: index === 0 ? "detailPasswordValue" : ("detailPasswordValue_" + index)
+                                                    SecretValue {
                                                         Layout.fillWidth: true
+                                                        label.objectName: index === 0 ? "detailPasswordValue" : ("detailPasswordValue_" + index)
                                                         // Fixed-width mask avoids leaking password length.
                                                         text: backend.passwordRevealed ? modelData : "••••••••••"
-                                                        size: 13.5
-                                                        color: theme.brightForeground
-                                                        horizontalAlignment: Text.AlignLeft
-                                                        wrapMode: Text.WrapAnywhere
                                                     }
 
                                                     VaultButton {
@@ -924,12 +959,20 @@ ApplicationWindow {
                                                             color: theme.secondaryForeground
                                                         }
 
-                                                        VaultText {
-                                                            objectName: "detailFieldValue_" + modelData.key
+                                                        SecretValue {
                                                             Layout.fillWidth: true
-                                                            text: modelData.sensitive && !backend.passwordRevealed
-                                                                  ? "••••••••••"
-                                                                  : modelData.value
+                                                            visible: modelData.sensitive
+                                                            label.objectName: modelData.sensitive ? "detailFieldValue_" + modelData.key : ""
+                                                            label.size: 13
+                                                            label.color: theme.foreground
+                                                            text: backend.passwordRevealed ? modelData.value : "••••••••••"
+                                                        }
+
+                                                        VaultText {
+                                                            objectName: modelData.sensitive ? "" : "detailFieldValue_" + modelData.key
+                                                            Layout.fillWidth: true
+                                                            visible: !modelData.sensitive
+                                                            text: modelData.value
                                                             size: 13
                                                             color: theme.foreground
                                                             horizontalAlignment: Text.AlignLeft
@@ -1059,21 +1102,27 @@ ApplicationWindow {
         property int activeRequestId: 0
 
         function resetFields() {
-            addTitleField.text = ""
-            addTypeCombo.currentIndex = 0
-            addUsernameField.text = ""
-            addPasswordField.text = ""
-            addTotpField.text = ""
-            addUrlField.text = ""
-            addNotesField.text = ""
+            addForm.reset()
             addDialog.errorText = ""
             addDialog.submitting = false
             addDialog.activeRequestId = 0
         }
 
+        function submit() {
+            if (!addSubmitButton.enabled)
+                return
+            addDialog.errorText = ""
+            const reqId = win.allocateWriteRequestId()
+            addDialog.activeRequestId = reqId
+            addDialog.submitting = true
+            const chosenType = win.itemTypes[addForm.typeIndex] || "login"
+            backend.addItem(addForm.titleText, chosenType, addForm.username, addForm.password,
+                            addForm.totp, addForm.url, addForm.notes, reqId)
+        }
+
         onOpened: {
             resetFields()
-            addTitleField.forceActiveFocus()
+            addForm.focusTitle()
         }
         onAboutToHide: resetFields()
         onClosed: resetFields()
@@ -1086,77 +1135,23 @@ ApplicationWindow {
             Flickable {
                 id: addFieldsScroll
                 Layout.fillWidth: true
-                Layout.preferredWidth: Math.min(win.width - 112, Math.round(400 * theme.textScale))
-                Layout.preferredHeight: Math.min(addFieldsColumn.implicitHeight + 4, Math.max(120, win.height - 220))
+                Layout.preferredWidth: win.itemDialogWidth
+                Layout.preferredHeight: Math.min(addForm.implicitHeight + 4, Math.max(120, win.height - 220))
                 Layout.maximumHeight: Math.max(120, win.height - 220)
                 clip: true
                 contentWidth: width
-                contentHeight: addFieldsColumn.implicitHeight + 4
+                contentHeight: addForm.implicitHeight + 4
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: VaultScrollBar { }
 
-                ColumnLayout {
-                    id: addFieldsColumn
+                ItemForm {
+                    id: addForm
                     y: 2
                     width: addFieldsScroll.contentHeight > addFieldsScroll.height ? addFieldsScroll.width - 8 : addFieldsScroll.width
-                    spacing: 10
-
-                    VaultField {
-                        id: addTitleField
-                        objectName: "addTitleField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("Title")
-                        enabled: !addDialog.submitting
-                    }
-
-                    VaultCombo {
-                        id: addTypeCombo
-                        objectName: "addTypeCombo"
-                        Layout.fillWidth: true
-                        enabled: !addDialog.submitting
-                        model: win.itemTypes.map(function(t) { return win.localizedType(t) })
-                    }
-
-                    VaultField {
-                        id: addUsernameField
-                        objectName: "addUsernameField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("Username")
-                        enabled: !addDialog.submitting
-                    }
-
-                    VaultField {
-                        id: addPasswordField
-                        objectName: "addPasswordField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("Password")
-                        echoMode: TextInput.Password
-                        enabled: !addDialog.submitting
-                    }
-
-                    VaultField {
-                        id: addTotpField
-                        objectName: "addTotpField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("TOTP secret (optional)")
-                        enabled: !addDialog.submitting
-                    }
-
-                    VaultField {
-                        id: addUrlField
-                        objectName: "addUrlField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("URL (optional)")
-                        enabled: !addDialog.submitting
-                    }
-
-                    VaultField {
-                        id: addNotesField
-                        objectName: "addNotesField"
-                        Layout.fillWidth: true
-                        placeholderText: qsTr("Notes (optional)")
-                        enabled: !addDialog.submitting
-                    }
+                    namePrefix: "add"
+                    typeNames: win.itemTypeNames
+                    editable: !addDialog.submitting
+                    onSubmitRequested: addDialog.submit()
                 }
             }
 
@@ -1188,17 +1183,9 @@ ApplicationWindow {
                     objectName: "addSubmitButton"
                     text: qsTr("Add")
                     primary: true
-                    enabled: addTitleField.text.trim().length > 0 && !addDialog.submitting && !backend.busy
-                    onClicked: {
-                        addDialog.errorText = ""
-                        const reqId = win.allocateWriteRequestId()
-                        addDialog.activeRequestId = reqId
-                        addDialog.submitting = true
-                        const chosenType = win.itemTypes[addTypeCombo.currentIndex] || "login"
-                        backend.addItem(addTitleField.text, chosenType, addUsernameField.text,
-                                        addPasswordField.text, addTotpField.text, addUrlField.text,
-                                        addNotesField.text, reqId)
-                    }
+                    keyHint: "⏎"
+                    enabled: addForm.titleText.trim().length > 0 && !addDialog.submitting && !backend.busy
+                    onClicked: addDialog.submit()
                 }
             }
         }
@@ -1217,7 +1204,7 @@ ApplicationWindow {
         topPadding: 0
         leftPadding: 24
         rightPadding: 24
-        bottomPadding: 20
+        bottomPadding: 22
         Material.roundedScale: theme.radius
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle {
@@ -1237,16 +1224,21 @@ ApplicationWindow {
             elide: Text.ElideRight
             leftPadding: 24
             rightPadding: 24
-            topPadding: 20
-            bottomPadding: 12
+            topPadding: 22
+            bottomPadding: 14
         }
 
         property string targetItemId: ""
         property string targetTitle: ""
         property string originalItemType: ""
+        property string originalPassword: ""
+        // Field key to value as loaded, for the standard and custom fields alike.
+        property var originalValues: ({})
         property string errorText: ""
         property bool submitting: false
         property int activeRequestId: 0
+
+        readonly property var standardFieldKeys: ["username", "totp", "url", "notes"]
 
         function isReservedFieldKey(key) {
             return key === "title" || key === "password" || key === "__deleted__"
@@ -1265,54 +1257,143 @@ ApplicationWindow {
             editDialog.submitting = false
             editDialog.activeRequestId = 0
             editRowsModel.clear()
+            editForm.reset()
+
+            const originals = {}
             const fields = backend.editableFields()
             for (let i = 0; i < fields.length; ++i) {
                 const f = fields[i]
-                editRowsModel.append({ fieldKey: f.key, fieldValue: f.value, originalValue: f.value, isNew: false })
+                originals[f.key] = f.value
+                const input = editForm.inputFor(f.key)
+                if (input)
+                    input.text = f.value
+                else
+                    editRowsModel.append({ fieldKey: f.key, fieldValue: f.value, originalValue: f.value, isNew: false })
             }
+            editDialog.originalValues = originals
+
+            // A conflicted item has several live passwords; one typed here replaces them all.
+            const passwords = backend.detailPasswords
+            editDialog.originalPassword = passwords.length === 1 ? passwords[0] : ""
+            editForm.password = editDialog.originalPassword
+            editForm.passwordPlaceholder = passwords.length > 1 ? qsTr("New password (leave blank to keep)") : ""
+
+            editForm.titleText = editDialog.targetTitle
             const typeIdx = win.itemTypes.indexOf(editDialog.originalItemType)
-            editTypeCombo.currentIndex = typeIdx >= 0 ? typeIdx : 0
-            editNewPasswordField.text = ""
+            editForm.typeIndex = typeIdx >= 0 ? typeIdx : 0
             editNewKeyField.text = ""
             editNewValueField.text = ""
-            editTypeCombo.forceActiveFocus()
+            editForm.focusTitle()
         }
 
         function clearDraft() {
             editDialog.targetItemId = ""
             editDialog.targetTitle = ""
             editDialog.originalItemType = ""
+            editDialog.originalPassword = ""
+            editDialog.originalValues = {}
             editDialog.errorText = ""
             editDialog.submitting = false
             editDialog.activeRequestId = 0
-            editNewPasswordField.text = ""
+            editForm.reset()
             editNewKeyField.text = ""
             editNewValueField.text = ""
             editRowsModel.clear()
+        }
+
+        function addDraftField() {
+            const k = editNewKeyField.text.trim()
+            if (k.length === 0)
+                return
+            if (k.indexOf("=") >= 0) {
+                editDialog.errorText = qsTr("Field names cannot be empty or contain '='.")
+                return
+            }
+            if (editDialog.isReservedFieldKey(k)) {
+                editDialog.errorText = qsTr("Reserved internal field names cannot be edited.")
+                return
+            }
+            const standardInput = editForm.inputFor(k)
+            if (standardInput) {
+                editDialog.errorText = qsTr("Field \"%1\" already exists. Edit the existing row instead.").arg(k)
+                standardInput.forceActiveFocus()
+                return
+            }
+            for (let i = 0; i < editRowsModel.count; ++i) {
+                if (editRowsModel.get(i).fieldKey === k) {
+                    editDialog.errorText = qsTr("Field \"%1\" already exists. Edit the existing row instead.").arg(k)
+                    const existing = editRowsRepeater.itemAt(i)
+                    if (existing && existing.valueField)
+                        existing.valueField.forceActiveFocus()
+                    return
+                }
+            }
+            editDialog.errorText = ""
+            editRowsModel.append({
+                fieldKey: k,
+                fieldValue: editNewValueField.text,
+                originalValue: "",
+                isNew: true
+            })
+            editNewKeyField.text = ""
+            editNewValueField.text = ""
+        }
+
+        function submit() {
+            if (!editSaveButton.enabled)
+                return
+            editDialog.errorText = ""
+            const out = []
+            const standard = {
+                username: editForm.username,
+                totp: editForm.totp,
+                url: editForm.url,
+                notes: editForm.notes
+            }
+            for (let i = 0; i < editDialog.standardFieldKeys.length; ++i) {
+                const key = editDialog.standardFieldKeys[i]
+                const value = standard[key]
+                const existed = editDialog.originalValues.hasOwnProperty(key)
+                const original = existed ? editDialog.originalValues[key] : ""
+                if (existed ? value !== original : value.length > 0)
+                    out.push({ key: key, value: value, originalValue: original, isNew: !existed })
+            }
+            for (let i = 0; i < editRowsModel.count; ++i) {
+                const row = editRowsModel.get(i)
+                if (row.isNew || row.fieldValue !== row.originalValue) {
+                    out.push({
+                        key: row.fieldKey,
+                        value: row.fieldValue,
+                        originalValue: row.originalValue,
+                        isNew: row.isNew
+                    })
+                }
+            }
+            // Clearing the password keeps the stored one; the CLI has no way to drop it.
+            const newPassword = editForm.password !== editDialog.originalPassword ? editForm.password : ""
+            const chosenType = win.itemTypes[editForm.typeIndex] || editDialog.originalItemType
+            const typeUpdate = chosenType !== editDialog.originalItemType ? chosenType : ""
+            const reqId = win.allocateWriteRequestId()
+            editDialog.activeRequestId = reqId
+            editDialog.submitting = true
+            backend.editItem(editDialog.targetTitle, typeUpdate, out, newPassword, reqId, editForm.titleText)
         }
 
         onAboutToHide: clearDraft()
         onClosed: clearDraft()
 
         ColumnLayout {
-            spacing: 8
+            spacing: 10
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
-
-            VaultCombo {
-                id: editTypeCombo
-                Layout.fillWidth: true
-                Layout.preferredWidth: Math.min(win.width - 112, Math.round(440 * theme.textScale))
-                enabled: !editDialog.submitting
-                model: win.itemTypes.map(function(t) { return win.localizedType(t) })
-            }
 
             Flickable {
                 id: editFieldsScroll
                 objectName: "editFieldsScroll"
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(editFieldsColumn.implicitHeight + 4, Math.max(72, win.height - 340))
-                Layout.maximumHeight: Math.max(72, win.height - 340)
+                Layout.preferredWidth: win.itemDialogWidth
+                Layout.preferredHeight: Math.min(editFieldsColumn.implicitHeight + 4, Math.max(120, win.height - 220))
+                Layout.maximumHeight: Math.max(120, win.height - 220)
                 clip: true
                 contentWidth: width
                 contentHeight: editFieldsColumn.implicitHeight + 4
@@ -1323,7 +1404,22 @@ ApplicationWindow {
                     id: editFieldsColumn
                     y: 2
                     width: editFieldsScroll.contentHeight > editFieldsScroll.height ? editFieldsScroll.width - 8 : editFieldsScroll.width
-                    spacing: 8
+                    spacing: 10
+
+                    ItemForm {
+                        id: editForm
+                        Layout.fillWidth: true
+                        namePrefix: "edit"
+                        typeNames: win.itemTypeNames
+                        editable: !editDialog.submitting
+                        onSubmitRequested: editDialog.submit()
+                    }
+
+                    SectionHeading {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        text: qsTr("Fields")
+                    }
 
                     Repeater {
                         id: editRowsRepeater
@@ -1334,10 +1430,10 @@ ApplicationWindow {
                             required property string fieldValue
                             property alias valueField: editRowValueField
                             Layout.fillWidth: true
-                            spacing: 10
+                            spacing: 12
 
                             VaultText {
-                                Layout.preferredWidth: Math.round(104 * theme.textScale)
+                                Layout.preferredWidth: Math.round(96 * theme.textScale)
                                 text: fieldKey
                                 size: 12
                                 horizontalAlignment: Text.AlignLeft
@@ -1352,85 +1448,44 @@ ApplicationWindow {
                                 text: fieldValue
                                 enabled: !editDialog.submitting
                                 placeholderText: qsTr("Value")
+                                Accessible.name: fieldKey
                                 onTextEdited: editRowsModel.setProperty(index, "fieldValue", text)
+                                onAccepted: editDialog.submit()
                             }
                         }
                     }
-                }
-            }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
 
-                VaultField {
-                    id: editNewKeyField
-                    objectName: "editNewKeyField"
-                    Layout.preferredWidth: Math.round(112 * theme.textScale)
-                    enabled: !editDialog.submitting
-                    placeholderText: qsTr("New field")
-                }
-
-                VaultField {
-                    id: editNewValueField
-                    objectName: "editNewValueField"
-                    Layout.fillWidth: true
-                    enabled: !editDialog.submitting
-                    placeholderText: qsTr("Value")
-                }
-
-                VaultButton {
-                    objectName: "editAddFieldButton"
-                    text: qsTr("Add")
-                    enabled: editNewKeyField.text.trim().length > 0 && !editDialog.submitting
-                    onClicked: {
-                        const k = editNewKeyField.text.trim()
-                        if (k.length === 0)
-                            return
-                        if (k.indexOf("=") >= 0) {
-                            editDialog.errorText = qsTr("Field names cannot be empty or contain '='.")
-                            return
+                        VaultField {
+                            id: editNewKeyField
+                            objectName: "editNewKeyField"
+                            Layout.preferredWidth: Math.round(96 * theme.textScale)
+                            enabled: !editDialog.submitting
+                            placeholderText: qsTr("New field")
+                            onAccepted: editNewValueField.forceActiveFocus()
                         }
-                        if (editDialog.isReservedFieldKey(k)) {
-                            editDialog.errorText = qsTr("Reserved internal field names cannot be edited.")
-                            return
+
+                        VaultField {
+                            id: editNewValueField
+                            objectName: "editNewValueField"
+                            Layout.fillWidth: true
+                            enabled: !editDialog.submitting
+                            placeholderText: qsTr("Value")
+                            onAccepted: editDialog.addDraftField()
                         }
-                        for (let i = 0; i < editRowsModel.count; ++i) {
-                            if (editRowsModel.get(i).fieldKey === k) {
-                                editDialog.errorText = qsTr("Field \"%1\" already exists. Edit the existing row instead.").arg(k)
-                                const existing = editRowsRepeater.itemAt(i)
-                                if (existing && existing.valueField) {
-                                    const rowTop = existing.y
-                                    const rowBottom = existing.y + existing.height
-                                    if (rowTop < editFieldsScroll.contentY)
-                                        editFieldsScroll.contentY = Math.max(0, rowTop)
-                                    else if (rowBottom > editFieldsScroll.contentY + editFieldsScroll.height)
-                                        editFieldsScroll.contentY = Math.max(0, rowBottom - editFieldsScroll.height)
-                                    existing.valueField.forceActiveFocus()
-                                }
-                                return
-                            }
+
+                        VaultButton {
+                            objectName: "editAddFieldButton"
+                            text: qsTr("Add")
+                            compact: true
+                            enabled: editNewKeyField.text.trim().length > 0 && !editDialog.submitting
+                            onClicked: editDialog.addDraftField()
                         }
-                        editDialog.errorText = ""
-                        editRowsModel.append({
-                            fieldKey: k,
-                            fieldValue: editNewValueField.text,
-                            originalValue: "",
-                            isNew: true
-                        })
-                        editNewKeyField.text = ""
-                        editNewValueField.text = ""
                     }
                 }
-            }
-
-            VaultField {
-                id: editNewPasswordField
-                objectName: "editNewPasswordField"
-                Layout.fillWidth: true
-                enabled: !editDialog.submitting
-                placeholderText: qsTr("New password (leave blank to keep)")
-                echoMode: TextInput.Password
             }
 
             VaultText {
@@ -1446,7 +1501,7 @@ ApplicationWindow {
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 6
+                Layout.topMargin: 8
                 spacing: 10
 
                 Item { Layout.fillWidth: true }
@@ -1461,28 +1516,10 @@ ApplicationWindow {
                     objectName: "editSaveButton"
                     text: qsTr("Save")
                     primary: true
-                    enabled: editDialog.targetTitle.length > 0 && !editDialog.submitting && !backend.busy
-                    onClicked: {
-                        editDialog.errorText = ""
-                        const out = []
-                        for (let i = 0; i < editRowsModel.count; ++i) {
-                            const row = editRowsModel.get(i)
-                            if (row.isNew || row.fieldValue !== row.originalValue) {
-                                out.push({
-                                    key: row.fieldKey,
-                                    value: row.fieldValue,
-                                    originalValue: row.originalValue,
-                                    isNew: row.isNew
-                                })
-                            }
-                        }
-                        const chosenType = win.itemTypes[editTypeCombo.currentIndex] || editDialog.originalItemType
-                        const typeUpdate = chosenType !== editDialog.originalItemType ? chosenType : ""
-                        const reqId = win.allocateWriteRequestId()
-                        editDialog.activeRequestId = reqId
-                        editDialog.submitting = true
-                        backend.editItem(editDialog.targetTitle, typeUpdate, out, editNewPasswordField.text, reqId)
-                    }
+                    keyHint: "⏎"
+                    enabled: editDialog.targetTitle.length > 0 && editForm.titleText.trim().length > 0
+                             && !editDialog.submitting && !backend.busy
+                    onClicked: editDialog.submit()
                 }
             }
         }
@@ -1532,6 +1569,7 @@ ApplicationWindow {
             }
             deleteDialog.targetItemId = backend.detailItemId
             deleteDialog.targetTitle = backend.detailTitle
+            deleteCancelButton.forceActiveFocus()
         }
 
         onClosed: {
@@ -1560,6 +1598,8 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
 
                 VaultButton {
+                    id: deleteCancelButton
+                    objectName: "deleteCancelButton"
                     text: qsTr("Cancel")
                     onClicked: deleteDialog.reject()
                 }
