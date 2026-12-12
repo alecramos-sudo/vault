@@ -31,16 +31,31 @@ xcodebuild \
 	CODE_SIGNING_ALLOWED=NO \
 	build
 
-# Sign the app bundle (there are no nested executables any more). Hardened
-# runtime (-o runtime) is always applied; a secure --timestamp is added only for
-# real identities (ad-hoc "-" has no cert to timestamp and would fail).
+# Sign the bundle (Sparkle.framework is its only nested code). Real identities get
+# the hardened runtime and a secure --timestamp. Ad-hoc ("-") gets neither: it has no
+# cert to timestamp, and the runtime's library validation refuses an ad-hoc framework
+# (no Team ID to match), so the app would not launch.
 sign() {
-	local ts=()
-	[[ "$SIGN_ID" != "-" ]] && ts=(--timestamp)
-	codesign --force --options runtime ${ts[@]+"${ts[@]}"} --sign "$SIGN_ID" "$@"
+	local opts=()
+	[[ "$SIGN_ID" != "-" ]] && opts=(--options runtime --timestamp)
+	codesign --force ${opts[@]+"${opts[@]}"} --sign "$SIGN_ID" "$@"
 }
 
 echo "==> Signing (identity: $SIGN_ID)"
+# Inside-out. With signing deferred, Xcode strips Sparkle.framework's headers when it
+# embeds it but keeps Sparkle's own signature, which still seals them; re-sign the
+# framework's helpers and the framework before the app.
+SPARKLE="$PRODUCT/Contents/Frameworks/Sparkle.framework"
+if [[ -d "$SPARKLE" ]]; then
+	for helper in \
+		"$SPARKLE/Versions/B/XPCServices/Downloader.xpc" \
+		"$SPARKLE/Versions/B/XPCServices/Installer.xpc" \
+		"$SPARKLE/Versions/B/Updater.app" \
+		"$SPARKLE/Versions/B/Autoupdate"; do
+		[[ -e "$helper" ]] && sign --preserve-metadata=entitlements "$helper"
+	done
+	sign "$SPARKLE"
+fi
 sign --entitlements vault/Vault.entitlements "$PRODUCT"
 
 echo "==> Verifying"

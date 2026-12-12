@@ -7,6 +7,14 @@ import PackageDescription
 
 let unixOnly = TargetDependencyCondition.when(platforms: [.macOS, .linux])
 
+// Apple SDKs ship sqlite3. pkg-config on a Mac with Homebrew's sqlite links that library
+// instead, so a shipped app would load a dylib only the build Mac has; only Linux asks pkg-config.
+#if os(Linux)
+	let sqlitePkgConfig: String? = "sqlite3"
+#else
+	let sqlitePkgConfig: String? = nil
+#endif
+
 let package = Package(
 	name: "vault",
 	platforms: [.macOS(.v26)],
@@ -27,7 +35,7 @@ let package = Package(
 		.systemLibrary(
 			name: "CSQLite",
 			path: "Sources/CSQLite",
-			pkgConfig: "sqlite3",
+			pkgConfig: sqlitePkgConfig,
 			providers: [.apt(["libsqlite3-dev"]), .brew(["sqlite3"])]
 		),
 		// Windows has no system sqlite3: build the vendored amalgamation (3.53.4, sqlite.org

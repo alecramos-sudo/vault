@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		DD5A00012FD000010000A001 /* VaultCommands in Frameworks */ = {isa = PBXBuildFile; productRef = DD5A00022FD000010000A002 /* VaultCommands */; };
+		DD5A00042FD000010000A004 /* VaultMacSupport in Frameworks */ = {isa = PBXBuildFile; productRef = DD5A00052FD000010000A005 /* VaultMacSupport */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -41,6 +42,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				DD5A00012FD000010000A001 /* VaultCommands in Frameworks */,
+				DD5A00042FD000010000A004 /* VaultMacSupport in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -84,6 +86,7 @@
 			name = vault;
 			packageProductDependencies = (
 				DD5A00022FD000010000A002 /* VaultCommands */,
+				DD5A00052FD000010000A005 /* VaultMacSupport */,
 			);
 			productName = Vault;
 			productReference = DDA960352FCC284300D561C6 /* vault.app */;
@@ -114,6 +117,7 @@
 			mainGroup = DDA9602C2FCC284300D561C6;
 			packageReferences = (
 				DD5A00032FD000010000A003 /* XCLocalSwiftPackageReference "../swift" */,
+				DD5A00062FD000010000A006 /* XCLocalSwiftPackageReference "VaultMacSupport" */,
 			);
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;
@@ -292,8 +296,8 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = chr33s.dev.vault;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = media.peakperspective.vault;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -327,8 +331,8 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = chr33s.dev.vault;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = media.peakperspective.vault;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -346,6 +350,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../swift;
 		};
+		DD5A00062FD000010000A006 /* XCLocalSwiftPackageReference "VaultMacSupport" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = VaultMacSupport;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -353,6 +361,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = DD5A00032FD000010000A003 /* XCLocalSwiftPackageReference "../swift" */;
 			productName = VaultCommands;
+		};
+		DD5A00052FD000010000A005 /* VaultMacSupport */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DD5A00062FD000010000A006 /* XCLocalSwiftPackageReference "VaultMacSupport" */;
+			productName = VaultMacSupport;
 		};
 /* End XCSwiftPackageProductDependency section */
 
